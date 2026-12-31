@@ -22,7 +22,7 @@ use ::zip::ZipWriter;
 use ::zip::write::SimpleFileOptions;
 
 use crate::cmd_args::resolve::RunLimits;
-use crate::report::types::{FailureCategory, ProcessingStage, SourceKind};
+use crate::report::types::{FailureCategory, SourceKind};
 use crate::report::Failure;
 use crate::source::{EntryKind, SourceSnapshot};
 use crate::validation::validate_snapshot;
@@ -345,8 +345,8 @@ async fn reclaims_payload_on_initial_deadline_or_cancellation() {
          */
         let expected = if cancelled { FailureCategory::NotApplied }
             else { FailureCategory::Deadline };
-        assert!(matches!(error.into_failure(), Failure::Execution {
-            category, stage: ProcessingStage::Preflight,
+        assert!(matches!(error.into_failure(), Failure::SourceExecution {
+            category, ..
         } if category == expected));
         assert!(!path.parent().unwrap().exists());
     }
@@ -577,10 +577,10 @@ async fn configured_pipeline_shares_stop_and_preserves_safe_failures() {
     let shared = stop();
     shared.cancel();
     assert!(matches!(acquire_and_plan_for_report(&config, shared).await,
-        Err(Failure::Execution { category: FailureCategory::NotApplied, .. })));
+        Err(Failure::SourceExecution { category: FailureCategory::NotApplied, .. })));
     let (_area, invalid) = configured_zip(b"\xffprivate-body");
     assert!(matches!(acquire_and_plan_for_report(&invalid, stop()).await,
-        Err(Failure::Input)));
+        Err(Failure::Input(_))));
     /*
      * 計画worker側の取消も外側observerへ通知される
      */

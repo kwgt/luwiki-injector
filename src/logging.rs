@@ -18,27 +18,37 @@ use crate::report::Report;
 ///
 /// 外部クレートの詳細ログを有効にしないロガーを作る。
 ///
+/// # 引数
+/// * `verbose` - 自クレートの補助ログを表示するか
+///
 /// # 戻り値
 /// 自クレートの補助情報だけをstderrへ出すBuilder
 ///
-fn builder() -> Builder {
+fn builder(verbose: bool) -> Builder {
     let mut builder = Builder::new();
     builder.filter_level(LevelFilter::Off)
-        .filter_module("luwiki_injector", LevelFilter::Info)
         .target(Target::Stderr)
         .format(|buffer, record| {
             writeln!(buffer, "[{}] {}", record.level(), record.args())
         });
+    if verbose {
+        builder.filter_module("luwiki_injector", LevelFilter::Info);
+    }
     builder
 }
 
 ///
 /// env_loggerを初期化する。
 ///
+/// # 引数
+/// * `verbose` - 自クレートの補助ログを表示するか
+///
 /// # 戻り値
 /// 初期化できた場合true。生の初期化エラーは出力しない。
 ///
-pub(crate) fn init() -> bool { builder().try_init().is_ok() }
+pub(crate) fn init(verbose: bool) -> bool {
+    builder(verbose).try_init().is_ok()
+}
 
 ///
 /// 結果報告の補助となる件数だけを記録する。
@@ -129,7 +139,7 @@ mod tests {
          * テスト内のログ出力先と安全な件数報告を準備する
          */
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let logger = builder().target(Target::Pipe(Box::new(
+        let logger = builder(true).target(Target::Pipe(Box::new(
             Buffer(Arc::clone(&bytes)),
         ))).build();
         let report = Report::preflight();

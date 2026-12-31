@@ -12,6 +12,9 @@ pub(crate) mod details;
 mod output;
 pub(crate) mod types;
 
+pub(crate) use output::{render_page_diagnostics, write_page_event};
+pub(crate) use types::VersionSkipReason;
+
 use std::collections::HashSet;
 
 use crate::cmd_args::CollectionError;
@@ -28,7 +31,15 @@ use self::details::{FailureDetail, RejectedExecution};
 pub(crate) enum Failure {
     Cli,
     Collection(CollectionError),
-    Input,
+    /// 入力不正の固定診断文。
+    Input(&'static str),
+    /// 入力の取得・検証中に失敗または停止したことを示す。
+    SourceExecution {
+        /// 他の実行失敗と共通の分類。
+        category: types::FailureCategory,
+        /// 入力値を含まない固定診断文。
+        message: &'static str,
+    },
     Execution {
         category: types::FailureCategory,
         stage: ProcessingStage,
@@ -68,9 +79,13 @@ impl Summary {
 #[derive(Debug)]
 pub(crate) struct Report {
     planned: bool,
+    /// 診断でBearerスコープを案内するか。
+    pub(crate) bearer: bool,
     pages: Vec<PageResult>,
     warnings: Vec<Warning>,
     failures: Vec<Failure>,
+    /// 事前認証確認の全体失敗を通常の汎用診断と区別する位置。
+    auth_failure: Option<usize>,
     /// NotExecutedの正当な確定記録も二重記録と区別する。
     recorded: Vec<bool>,
     /// ページ開始前等の元詳細。
@@ -92,8 +107,8 @@ impl Report {
     ///
     pub(crate) fn preflight() -> Self {
         Self {
-            planned: false, pages: Vec::new(),
-            warnings: Vec::new(), failures: Vec::new(), recorded: Vec::new(),
+            planned: false, bearer: false, pages: Vec::new(),
+            warnings: Vec::new(), failures: Vec::new(), auth_failure: None, recorded: Vec::new(),
             global_details: Vec::new(), global_warnings: Vec::new(),
             rejected: Vec::new(), execution_first_failure: None,
         }
@@ -133,8 +148,8 @@ impl Report {
             details: details::ResultDetails::default(),
         }).collect::<Vec<_>>();
         let recorded = vec![false; pages.len()];
-        Ok(Self { planned: true, pages, recorded,
-            warnings: Vec::new(), failures: Vec::new(),
+        Ok(Self { planned: true, bearer: false, pages, recorded,
+            warnings: Vec::new(), failures: Vec::new(), auth_failure: None,
             global_details: Vec::new(), global_warnings: Vec::new(),
             rejected: Vec::new(), execution_first_failure: None })
     }
@@ -179,6 +194,7 @@ impl Report {
     {
         self.failures.iter().any(|failure| matches!(failure,
             Failure::Execution { category: recorded, .. }
+                | Failure::SourceExecution { category: recorded, .. }
                 if *recorded == category))
     }
 
@@ -270,7 +286,8 @@ impl Report {
             || (page.details.stop.is_some() && !applied)
             || (matches!(page.outcome, PageOutcome::Created
                 | PageOutcome::Updated | PageOutcome::Recreated
-                | PageOutcome::SkippedIdentical)
+                | PageOutcome::SkippedIdentical
+                | PageOutcome::SkippedVersion(_))
                 && !page.details.warnings.is_empty())
         { return Err(ReportError::InconsistentWarning); }
         Ok(())
@@ -289,6 +306,9 @@ impl Report {
     pub(crate) fn fail_detail(&mut self, detail: FailureDetail,
         warnings: Vec<types::OperationWarning>)
     {
+        if detail.auth_failure() {
+            self.auth_failure = Some(self.failures.len());
+        }
         self.fail(Failure::Execution { category: detail.category(),
             stage: detail.stage.unwrap_or(ProcessingStage::Preflight) });
         self.global_details.push(detail);
@@ -364,7 +384,8 @@ impl Report {
                  * 確定した適用操作を一つだけ加算する
                  */
                 PageOutcome::Created => summary.created += 1,
-                PageOutcome::SkippedIdentical => summary.skipped += 1,
+                PageOutcome::SkippedIdentical
+                | PageOutcome::SkippedVersion(_) => summary.skipped += 1,
                 PageOutcome::Updated => summary.updated += 1,
                 PageOutcome::Recreated => summary.recreated += 1,
                 PageOutcome::AppliedWithWarning { action, .. } => {
@@ -407,7 +428,8 @@ impl Report {
         let summary = self.summary();
         if summary.failed > 0 || self.pages.iter().any(|page|
             page.details.stop.is_some()) || self.failures.iter()
-            .any(|v| matches!(v, Failure::Execution { .. }))
+            .any(|v| matches!(v, Failure::Execution { .. }
+                | Failure::SourceExecution { .. }))
         {
             return 1;
         }

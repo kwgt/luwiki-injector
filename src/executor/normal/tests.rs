@@ -929,14 +929,14 @@ async fn foreign_snapshot_is_rejected_before_lock() {
         Reply::new(200, b"before".to_vec())]).await;
     let first = executor(&server, &shared, false, &[(b"a.md", b"target")])
         .await;
-    let PageProgress::ExistingDifferent(snapshot) = prepare(&first, 0).await
+    let PageProgress::ExistingDifferent(snapshot) = prepare_observed(&first, 0, &mut |_| ()).await
         else { panic!("snapshot") };
     /*
      * 別計画へ渡したsnapshotの拒否と、lock要求がないことを確認する
      */
     let second = executor(&server, &shared, false, &[(b"a.md", b"target")])
         .await;
-    let step = change(&second, 0, snapshot, None).await;
+    let step = change(&second, 0, snapshot, &mut |_| (), None).await;
     assert!(step.is_failed());
     methods(&server, &["GET", "GET", "GET"]);
     assert!(shared.checkpoint().is_ok());

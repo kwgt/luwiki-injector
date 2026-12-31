@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -20,12 +21,16 @@ use std::time::{Duration, SystemTime};
 /// 秘密値を使わない試験応答。
 ///
 pub struct Reply {
-    /// 確定したHTTP status。
-    status: u16,
+    /// 送信するHTTP status。Noneは応答前の接続切断。
+    status: Option<u16>,
+    /// 切断を模擬するときだけ宣言する長さ。
+    declared_size: Option<usize>,
     /// 応答する合成本文。
     body: Vec<u8>,
     /// 任意の固定dummy lock token。
     token: Option<&'static str>,
+    /// 診断を確認するまで応答を保留する試験用の通知。
+    notice: Option<Receiver<()>>,
 }
 
 impl Reply {
@@ -40,7 +45,46 @@ impl Reply {
     /// lockなしの合成応答
     ///
     pub fn new(status: u16, body: &[u8]) -> Self {
-        Self { status, body: body.to_vec(), token: None }
+        Self { status: Some(status), declared_size: None, body: body.to_vec(), token: None,
+            notice: None }
+    }
+
+    ///
+    /// 完全な要求を受け取った後、応答せずに接続を閉じる。
+    ///
+    /// # 戻り値
+    /// HTTP応答が失われる場合の試験設定。
+    ///
+    #[allow(dead_code)]
+    pub fn disconnect() -> Self {
+        Self { status: None, declared_size: None, body: Vec::new(),
+            token: None, notice: None }
+    }
+
+    ///
+    /// 応答ヘッダーを送った後に本文を読み切れないケースを作る。
+    /// # 戻り値
+    /// 実際の本文より長いContent-Lengthで接続を閉じる合成応答。
+    ///
+    #[allow(dead_code)]
+    pub fn truncated(mut self) -> Self {
+        self.declared_size = Some(self.body.len() + 1);
+        self
+    }
+
+    ///
+    /// テスト側が診断を読んだことを通知するまで応答を保留する。
+    ///
+    /// # 引数
+    /// * `notice` - 診断を読んだときに一度通知する受信先
+    ///
+    /// # 戻り値
+    /// 通知待ちの合成応答。
+    ///
+    #[allow(dead_code)]
+    pub fn wait_for_notice(mut self, notice: Receiver<()>) -> Self {
+        self.notice = Some(notice);
+        self
     }
 
     ///
@@ -70,12 +114,18 @@ impl Reply {
     /// なし。子の途中終了による切断はfixtureを停止しない。
     ///
     fn send(self, stream: &mut TcpStream) {
+        if let Some(notice) = self.notice {
+            if notice.recv_timeout(Duration::from_secs(5)).is_err() {
+                return;
+            }
+        }
+        let Some(status) = self.status else { return; };
         /*
          * 完全長headerと任意lockを組み立てる
          */
         let mut header = format!("HTTP/1.1 {} Fixture\r\n\
-            Content-Length: {}\r\nConnection: close\r\n", self.status,
-            self.body.len());
+            Content-Length: {}\r\nConnection: close\r\n", status,
+            self.declared_size.unwrap_or(self.body.len()));
         if let Some(token) = self.token {
             let expire: chrono::DateTime<chrono::Utc> =
                 (SystemTime::now() + Duration::from_secs(600)).into();
@@ -208,7 +258,7 @@ impl Server {
     /// drop時に専用threadを回収するserver
     ///
     pub fn new(replies: Vec<Reply>) -> Self {
-        Self::prepare(replies, None)
+        Self::prepare(replies, None, true)
     }
 
     ///
@@ -226,7 +276,19 @@ impl Server {
         mut authorization: reqwest::header::HeaderValue) -> Self
     {
         authorization.set_sensitive(true);
-        Self::prepare(replies, Some(authorization))
+        Self::prepare(replies, Some(authorization), true)
+    }
+
+    ///
+    /// 事前確認を含むHTTP応答をすべて明示する。
+    /// # 引数
+    /// * `replies` - 事前確認から始まる応答列
+    /// # 戻り値
+    /// 模擬Wiki
+    ///
+    #[allow(dead_code)]
+    pub fn scripted(replies: Vec<Reply>) -> Self {
+        Self::prepare(replies, None, false)
     }
 
     ///
@@ -243,7 +305,7 @@ impl Server {
     /// drop時にthreadを回収するloopback
     ///
     fn prepare(replies: Vec<Reply>,
-        expected: Option<reqwest::header::HeaderValue>) -> Self
+        expected: Option<reqwest::header::HeaderValue>, hello: bool) -> Self
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -253,6 +315,7 @@ impl Server {
         let received = Arc::clone(&requests);
         let finished = Arc::clone(&done);
         let mut replies = VecDeque::from(replies);
+        let mut hello = hello;
         /*
          * 完了後も待機済み接続を排出してから監視を閉じる
          */
@@ -271,9 +334,15 @@ impl Server {
                     if let Some(request) = Request::read(&mut stream,
                         expected.as_ref())
                     {
+                        let auth_check = hello && request.method == "GET"
+                            && request.target == "/api/hello"
+                            && received.lock().unwrap().is_empty();
+                        hello = false;
                         received.lock().unwrap().push(request);
-                        replies.pop_front().unwrap_or_else(||
-                            Reply::new(503, b"{}")).send(&mut stream);
+                        let reply = if auth_check { Reply::new(200, b"hello") }
+                            else { replies.pop_front().unwrap_or_else(||
+                                Reply::new(503, b"{}")) };
+                        reply.send(&mut stream);
                     }
                 }
                 /*
@@ -300,6 +369,21 @@ impl Server {
     /// 検査処理の戻り値
     ///
     pub fn inspect<T>(&self, inspect: impl FnOnce(&[Request]) -> T) -> T {
+        self.inspect_all(|requests| {
+            let start = usize::from(requests.first().is_some_and(|request|
+                request.target == "/api/hello" && request.method == "GET"));
+            inspect(&requests[start..])
+        })
+    }
+
+    ///
+    /// 認証事前確認を含む全要求を検査する。
+    /// # 引数
+    /// * `inspect` - 照合処理
+    /// # 戻り値
+    /// 照合処理の戻り値
+    ///
+    pub fn inspect_all<T>(&self, inspect: impl FnOnce(&[Request]) -> T) -> T {
         inspect(&self.requests.lock().unwrap())
     }
 }

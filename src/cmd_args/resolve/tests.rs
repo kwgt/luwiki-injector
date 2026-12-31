@@ -152,6 +152,44 @@ fn selected_values_override_invalid_lower_candidates() {
 }
 
 ///
+/// CLIとTOMLから新しい衝突モードを選択できることを確認する。
+///
+/// # 注記
+/// 正規名と短縮形をそれぞれ指定し、CLIとTOMLの優先順位も確認する。
+///
+/// # 戻り値
+/// なし。選択されたモードが期待値と異なると失敗する。
+///
+#[test]
+fn resolves_version_compare_from_cli_and_toml() {
+    /*
+     * 別のモードをTOMLに指定し、CLIの正規名と短縮形を優先する
+     */
+    for mode in ["version_compare", "vercomp"] {
+        let (_temporary, input) = fixture(
+            &["-t", "value", "--mode", mode, "owner/repo"],
+            "[page]\nmode='update'\n", &[], 0o600,
+        );
+        let resolved = resolve_with(input, &mut Prompt::non_tty())
+            .expect("CLIの版比較モードを解決する");
+        assert_eq!(resolved.settings.mode, Mode::VersionCompare);
+    }
+
+    /*
+     * CLIでモードを省略し、TOMLの正規名と短縮形を選択する
+     */
+    for mode in ["version_compare", "vercomp"] {
+        let document = format!("[page]\nmode='{mode}'\n");
+        let (_temporary, input) = fixture(
+            &["-t", "value", "owner/repo"], &document, &[], 0o600,
+        );
+        let resolved = resolve_with(input, &mut Prompt::non_tty())
+            .expect("TOMLの版比較モードを解決する");
+        assert_eq!(resolved.settings.mode, Mode::VersionCompare);
+    }
+}
+
+///
 /// 検証済み設定のsource・上限・認証を共通取得とReportへ渡す。
 ///
 /// # 概要
@@ -696,4 +734,46 @@ fn validates_each_config_limit_at_the_resolution_boundary() {
             }
         }
     }
+}
+
+///
+/// 証明書設定の採用順と相対パスを確認する。
+/// # 注記
+/// TOMLと同じ場所に壊れた束を置き、環境変数と空のCLI指定で
+/// 順に上書きする。採用元ごとの固定診断を照合する。
+/// # 戻り値
+/// なし。異なる候補の採用や誤ったパスの解決時はassertで失敗する。
+///
+#[test]
+fn resolves_only_the_adopted_wiki_cert_bundle() {
+    const CONFIG: &str = "[server]\ntoken = 'dummy'\ncert_bundle = 'bad.pem'";
+    /*
+     * TOMLの相対パスは設定ファイルの場所から解決される
+     */
+    let (directory, input) = fixture(&["source.zip"], CONFIG, &[], 0o600);
+    fs::write(directory.path().join("bad.pem"),
+        b"-----BEGIN CERTIFICATE-----\n")
+        .expect("不正な証明書束を作成");
+    let error = resolve_with(input, &mut Prompt::non_tty()).unwrap_err();
+    assert_eq!(error, ValidationError::CertBundle(
+        "[server].cert_bundle", "証明書束のPEM形式が不正です",
+    ));
+
+    /*
+     * CLIと環境変数の空値は下位候補へ切り替えず拒否する
+     */
+    let env = [("LUWIKI_CERT_BUNDLE", "")];
+    let (_directory, input) = fixture(&["source.zip"], CONFIG, &env, 0o600);
+    let error = resolve_with(input, &mut Prompt::non_tty()).unwrap_err();
+    assert_eq!(error, ValidationError::CertBundle(
+        "LUWIKI_CERT_BUNDLE", "証明書ファイルの指定が空です",
+    ));
+
+    let (_directory, input) = fixture(
+        &["source.zip", "-b", ""], CONFIG, &env, 0o600,
+    );
+    let error = resolve_with(input, &mut Prompt::non_tty()).unwrap_err();
+    assert_eq!(error, ValidationError::CertBundle(
+        "--wiki-cert-bundle", "証明書ファイルの指定が空です",
+    ));
 }

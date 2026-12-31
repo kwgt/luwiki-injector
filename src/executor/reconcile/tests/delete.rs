@@ -206,7 +206,8 @@ async fn recreation_failures_retain_delete_warning_and_old_identity() {
              */
             0 => {
                 replies.push(Reply::new(403, b"{}".to_vec()));
-                (ProcessingStage::CreateDraft, 13, false, 0)
+                replies.push(Reply::new(401, b"{}".to_vec()));
+                (ProcessingStage::CreateDraft, 14, false, 0)
             }
             1 => {
                 replies.push(Reply { status: None, body: Vec::new(),
@@ -248,7 +249,12 @@ async fn recreation_failures_retain_delete_warning_and_old_identity() {
             overwrite(&server, &shared, true).await.run().await.into_parts();
         assert_eq!(first, Some(0));
         assert!(rejected.is_empty());
-        assert!(matches!(pages[1].execution(), PageExecution::NotExecuted));
+        if case == 0 {
+            assert!(matches!(pages[1].execution(), PageExecution::Failed(v)
+                if v.stage() == ProcessingStage::Lookup));
+        } else {
+            assert!(matches!(pages[1].execution(), PageExecution::NotExecuted));
+        }
         let (_, known, last, result, cleanup, attempted, details) =
             pages.remove(0).into_parts();
         assert!(matches!(&result, PageExecution::Failed(v)

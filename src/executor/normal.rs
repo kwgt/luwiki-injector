@@ -16,9 +16,10 @@ use crate::wiki_client::{LockLease, LookupResult, Origin, ReceivedBody,
 use crate::wiki_client::adapter::execution_failure;
 use crate::wiki_client::types::{PathKind, PathRelation, SendState};
 
-use super::{Executor, PageProcessor, reconcile};
+use super::{Executor, OperationUpdate, PageProcessor, StageObserver, reconcile};
 use super::compare::{BodyRelation, compare_received};
-use super::prepare::{ExistingSnapshot, PageProgress, create_page, prepare};
+use super::prepare::{ExistingSnapshot, PageProgress, create_page,
+    prepare_observed};
 use super::types::{Completion, ExecutorFailure, KnownPageFacts, LocalKind,
     PageStep};
 
@@ -34,20 +35,25 @@ impl PageProcessor for NormalProcessor {
     /// # 引数
     /// * `index` - 次に一度だけ処理する計画位置
     /// * `executor` - 同じ計画/client/停止
+    /// * `observe` - 到達した処理段階の通知先
     ///
     /// # 戻り値
     /// 実処理の結果。相違を成功stubへしない。
     ///
-    async fn process(&mut self, index: usize, executor: &Executor) -> PageStep {
+    async fn process(
+        &mut self, index: usize, executor: &Executor,
+        observe: &mut StageObserver<'_>,
+    ) -> PageStep {
         #[cfg(test)]
         let action = tests::take_action();
-        match prepare(executor, index).await {
+        match prepare_observed(executor, index, observe).await {
             PageProgress::Finished(step) => step,
             PageProgress::ExistingDifferent(snapshot) => {
                 #[cfg(test)]
-                let step = change(executor, index, snapshot, action).await;
+                let step = change(executor, index, snapshot, observe, action)
+                    .await;
                 #[cfg(not(test))]
-                let step = change(executor, index, snapshot).await;
+                let step = change(executor, index, snapshot, observe).await;
                 step
             }
         }
@@ -200,34 +206,41 @@ impl Attempt {
     /// # 引数
     /// * `executor` - 同じclient/停止
     /// * `failure` - 元の主原因
+    /// * `observe` - 到達した処理段階の通知先
     ///
     /// # 戻り値
     /// 主原因/解除失敗/試行を別所有する結果
     ///
-    async fn failed(&mut self, executor: &Executor, failure: ExecutorFailure)
-        -> PageStep
-    {
-        let step = PageStep::failed(failure, std::mem::take(&mut self.known),
-            None);
+    async fn failed(
+        &mut self, executor: &Executor, failure: ExecutorFailure,
+        observe: &mut StageObserver<'_>,
+    ) -> PageStep {
+        let known = std::mem::take(&mut self.known);
+        let failed = |failure| PageStep::failed(failure, known, None);
         /*
          * 非draft/保持根拠と有効境界がない場合は解放を開始しない
          */
         if !self.held.as_ref().is_some_and(|held|
             held.releasable(&self.id, &executor.stop))
-        { return step; }
-        if let Err(failure) = self.checkpoint(&executor.stop,
+        { return failed(failure); }
+        if let Err(stopped) = self.checkpoint(&executor.stop,
             ProcessingStage::ReleaseLock).await
-        { return step.with_auxiliary(failure); }
-        let Some(held) = self.held.as_mut() else { return step; };
-        if !held.releasable(&self.id, &executor.stop) { return step; }
+        { return failed(failure).with_auxiliary(stopped); }
+        let Some(held) = self.held.as_mut() else { return failed(failure); };
+        if !held.releasable(&self.id, &executor.stop) {
+            return failed(failure);
+        }
         /*
          * client関数呼出を数え、成功でも主原因は成功へ戻さない
          */
+        observe(OperationUpdate::HandlingFailure(&failure,
+            ProcessingStage::ReleaseLock));
+        observe(OperationUpdate::Stage(ProcessingStage::ReleaseLock));
         let result = executor.client.release_lock(&self.id, &mut held.lease)
             .await.map(|_| ()).map_err(|failure|
                 execution_failure(failure, ProcessingStage::ReleaseLock,
                     Vec::new()));
-        step.with_cleanup(result)
+        failed(failure).with_cleanup(result)
     }
 }
 
@@ -242,11 +255,13 @@ impl Attempt {
 /// * `index` - 同じ計画位置
 /// * `snapshot` - private生成口の事前情報
 /// * `action` - 試験専用同期操作
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 正常Updated/Recreatedまたは主/解除失敗
 ///
 async fn change(executor: &Executor, index: usize, snapshot: ExistingSnapshot,
+    observe: &mut StageObserver<'_>,
     #[cfg(test)] action: Option<tests::Action>) -> PageStep
 {
     let mut guard = CancelOnDrop::new(executor.stop.clone());
@@ -263,7 +278,7 @@ async fn change(executor: &Executor, index: usize, snapshot: ExistingSnapshot,
     let mut attempt = Attempt::new(id, revision, body, action);
     #[cfg(not(test))]
     let mut attempt = Attempt::new(id, revision, body);
-    let result = apply(executor, index, &mut attempt).await;
+    let result = apply(executor, index, &mut attempt, observe).await;
     /*
      * DELETE確定後だけ旧情報を新draftの独立した作成へ引き渡す
      */
@@ -272,7 +287,8 @@ async fn change(executor: &Executor, index: usize, snapshot: ExistingSnapshot,
          * 正常変更の完了種別と新旧所有情報を確定する
          */
         Ok(true) => create_page(executor, index,
-            std::mem::take(&mut attempt.known), Completion::Recreated).await,
+            std::mem::take(&mut attempt.known), Completion::Recreated,
+            observe).await,
         Ok(false) => {
             #[cfg(test)]
             tests::after_completion(&executor.stop, &mut attempt.action);
@@ -283,15 +299,15 @@ async fn change(executor: &Executor, index: usize, snapshot: ExistingSnapshot,
          * 元異常を単回照合または保持確実な既存lockの解放へ渡す
          */
         Err(failure) if reconcile::eligible_delete(&failure) => {
-            recreate_after_failure(executor, index, &mut attempt, failure)
-                .await
+            recreate_after_failure(executor, index, &mut attempt, failure,
+                observe).await
         }
         Err(failure) if reconcile::eligible(&failure) => {
             reconcile::after_put(executor, index, &attempt.id, failure,
-                Completion::Updated, std::mem::take(&mut attempt.known))
-                .await
+                Completion::Updated, std::mem::take(&mut attempt.known),
+                observe).await
         }
-        Err(failure) => attempt.failed(executor, failure).await,
+        Err(failure) => attempt.failed(executor, failure, observe).await,
     };
     guard.disarm();
     step
@@ -308,19 +324,21 @@ async fn change(executor: &Executor, index: usize, snapshot: ExistingSnapshot,
 /// * `index` - 同じ計画位置
 /// * `attempt` - 旧情報と資源を所有する一件
 /// * `failure` - 元DELETE失敗
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 復旧情報を持つ停止、または警告付き再作成結果
 ///
 async fn recreate_after_failure(executor: &Executor, index: usize,
-    attempt: &mut Attempt, failure: ExecutorFailure) -> PageStep
+    attempt: &mut Attempt, failure: ExecutorFailure,
+    observe: &mut StageObserver<'_>) -> PageStep
 {
     let known = std::mem::take(&mut attempt.known);
     /*
      * 一度だけ照合し不確定leaseの再使用や補完解除をしない
      */
     match reconcile::after_delete(executor, index, &attempt.id, failure,
-        known).await
+        known, observe).await
     {
         reconcile::DeleteProgress::Finished(step) => step,
         reconcile::DeleteProgress::Recreate(known, details) => {
@@ -333,7 +351,7 @@ async fn recreate_after_failure(executor: &Executor, index: usize,
                 return PageStep::failed(failure, known, None)
                     .with_prior_details(details);
             }
-            create_page(executor, index, known, Completion::Recreated)
+            create_page(executor, index, known, Completion::Recreated, observe)
                 .await.with_prior_details(details)
         }
     }
@@ -349,15 +367,18 @@ async fn recreate_after_failure(executor: &Executor, index: usize,
 /// * `executor` - 同一client/計画/停止
 /// * `index` - 検査済み位置
 /// * `attempt` - 旧本文/lease/判明情報の所有者
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// trueは正常DELETE確定、falseは正常PUT確定、または元失敗
 ///
-async fn apply(executor: &Executor, index: usize, attempt: &mut Attempt)
-    -> Result<bool, ExecutorFailure>
-{
+async fn apply(
+    executor: &Executor, index: usize, attempt: &mut Attempt,
+    observe: &mut StageObserver<'_>,
+) -> Result<bool, ExecutorFailure> {
     let stage = ProcessingStage::AcquireLock;
     attempt.checkpoint(&executor.stop, stage).await?;
+    observe(OperationUpdate::Stage(stage));
     let lease = executor.client.acquire_lock(&attempt.id).await
         .map_err(|failure| Attempt::wiki(failure, stage))?;
     attempt.held = Some(HeldExisting { lease, non_draft: false,
@@ -366,9 +387,9 @@ async fn apply(executor: &Executor, index: usize, attempt: &mut Attempt)
     /*
      * 失敗後の補完GETなしで非draft/lock観測を先に得る
      */
-    recheck(executor, index, attempt).await?;
+    recheck(executor, index, attempt, observe).await?;
     let stage = match &executor.mode {
-        Mode::Update => ProcessingStage::PutSource,
+        Mode::Update | Mode::VersionCompare => ProcessingStage::PutSource,
         Mode::Overwrite => ProcessingStage::DeleteOld,
         Mode::Error => return Err(ExecutorFailure::local(
             LocalKind::ResultInvariant, ProcessingStage::Preflight)),
@@ -380,13 +401,15 @@ async fn apply(executor: &Executor, index: usize, attempt: &mut Attempt)
     /*
      * 同じ有効資源だけで更新または旧削除を実行する
      */
-    if executor.mode == Mode::Update {
+    if stage == ProcessingStage::PutSource {
         let body = executor.plan.upload_body(index).map_err(|_|
             ExecutorFailure::local(LocalKind::PlanPosition, stage))?;
+        observe(OperationUpdate::Stage(stage));
         executor.client.put_source(&attempt.id, &mut held.lease, body).await
             .map_err(|failure| Attempt::wiki(failure, stage))?;
         Ok(false)
     } else {
+        observe(OperationUpdate::Stage(stage));
         executor.client.delete_page(&attempt.id, &mut held.lease).await
             .map_err(|failure| Attempt::wiki(failure, stage))?;
         attempt.known.old_delete_confirmed = true;
@@ -406,17 +429,20 @@ async fn apply(executor: &Executor, index: usize, attempt: &mut Attempt)
 /// * `executor` - 同じclient/停止
 /// * `index` - 同じ位置
 /// * `attempt` - 独立事前本文と旧lease
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 相違なし、または元失敗/観測Conflict
 ///
-async fn recheck(executor: &Executor, index: usize, attempt: &mut Attempt)
-    -> Result<(), ExecutorFailure>
-{
+async fn recheck(
+    executor: &Executor, index: usize, attempt: &mut Attempt,
+    observe: &mut StageObserver<'_>,
+) -> Result<(), ExecutorFailure> {
     let stage = ProcessingStage::Recheck;
     let conflict = || ExecutorFailure::local(LocalKind::Conflict, stage);
     attempt.checkpoint(&executor.stop, stage).await?;
     let path = &executor.plan.pages()[index].identity().path;
+    observe(OperationUpdate::Stage(stage));
     let meta = executor.client.read_meta(&attempt.id, path).await
         .map_err(|failure| Attempt::wiki(failure, stage))?;
     attempt.known.old_lock_observed = Some(meta.locked());

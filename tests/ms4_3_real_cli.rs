@@ -119,7 +119,7 @@ impl Case {
         self.archive(&input, entries)?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_luwiki-injector"));
         environment.configure_child(&mut command, auth);
-        command.arg("--config-path").arg(config).args(["--prefix", &self.prefix,
+        command.args(["--verbose", "--config-path"]).arg(config).args(["--prefix", &self.prefix,
             "--mode", mode]).arg(input).stdin(Stdio::null())
             .env("XDG_CONFIG_HOME", self.area.path()).env("RUST_LOG", "trace");
         /*

@@ -74,6 +74,19 @@ impl WikiClient {
     }
 
     ///
+    /// Wikiの認証と疎通を一度だけ確認する。
+    /// # 戻り値
+    /// 所定の応答を完全受信した場合は成功、それ以外は安全な失敗。
+    ///
+    pub(crate) async fn check_auth(&self) -> Result<(), WikiFailure> {
+        let operation = WikiOperation::CheckAuth;
+        let url = self.transport.url(&["api", "hello"])
+            .map_err(|kind| local_failure(operation, kind, None))?;
+        self.transport.get(url, operation, None, Job::Hello).await?;
+        Ok(())
+    }
+
+    ///
     /// 検証済みpathの有効IDを初回照会する。
     ///
     /// # 引数

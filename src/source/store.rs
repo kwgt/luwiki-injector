@@ -235,8 +235,11 @@ pub(crate) fn validate_name(raw: &[u8], kind: EntryKind)
     let name = if kind == EntryKind::Directory {
         value.strip_suffix('/').unwrap_or(value)
     } else { value };
+    if name.chars().any(char::is_whitespace) {
+        return Err(SourceError::EntryWhitespace);
+    }
     if name.starts_with('/') || name.contains('\\') || name.contains('\u{fffd}')
-        || name.chars().any(|v| v.is_whitespace() || v.is_control())
+        || name.chars().any(char::is_control)
         || name.split('/').any(|v| matches!(v, "" | "." | ".."))
     {
         return Err(SourceError::InvalidPath);

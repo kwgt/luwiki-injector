@@ -418,7 +418,7 @@ fn check_local_header(bytes: &[u8], entry: &CentralEntry) -> Result<()> {
 /// 生のZIP名をページソースのパス条件で検証
 ///
 /// # 概要
-/// 生名の厳格UTF-8・禁止文字・segmentを検査し、非ASCIIにはUTF-8 flagを要求する。
+/// UTF-8フラグの有無にかかわらず生名のUTF-8・禁止文字・segmentを検査する。
 ///
 /// # 引数
 /// - `entry`: 中央ディレクトリのエントリ
@@ -437,17 +437,13 @@ fn check_name(entry: &CentralEntry) -> Result<&str> {
     ensure!(!name.chars().any(char::is_whitespace), "whitespace");
     ensure!(!name.chars().any(char::is_control), "control character");
     /*
-     * segmentの安全性と非ASCIIのUTF-8 flagを照合する
+     * 相対パスの各segmentの安全性を検査する
      */
     let body = name.strip_suffix('/').unwrap_or(name);
     ensure!(
         body.split('/').all(|part| !part.is_empty()
             && part != "." && part != ".."),
         "unsafe path segment"
-    );
-    ensure!(
-        name.is_ascii() || entry.flags & UTF8_BIT != 0,
-        "non-ASCII name without UTF-8 flag"
     );
     Ok(name)
 }

@@ -8,7 +8,7 @@
 //! 旧ID削除とpath不存在を個別確認し完全500だけ再作成へ渡す
 //!
 
-use crate::executor::Executor;
+use crate::executor::{Executor, OperationUpdate, StageObserver};
 use crate::executor::types::{ExecutorFailure, KnownPageFacts, LocalKind,
     PageDetails, PageStep};
 use crate::report::types::{ObservedState, PageId, ProcessingStage};
@@ -85,12 +85,14 @@ pub(in crate::executor) fn eligible_delete(failure: &ExecutorFailure) -> bool {
 /// * `index` - 成立計画の位置
 /// * `id` - 旧DELETEへ渡した確定ID
 /// * `observation` - 成功した部分観測とpath結果を残す受け手
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 観測完了、または元DELETEを置き換えない補助失敗
 ///
 async fn check_delete(executor: &Executor, index: usize, id: &PageId,
-    observation: &mut DeleteObservation) -> Result<(), ExecutorFailure>
+    observation: &mut DeleteObservation, observe: &mut StageObserver<'_>)
+    -> Result<(), ExecutorFailure>
 {
     let page = executor.plan.pages().get(index).ok_or_else(||
         ExecutorFailure::local(LocalKind::PlanPosition,
@@ -100,6 +102,7 @@ async fn check_delete(executor: &Executor, index: usize, id: &PageId,
      * 旧IDの状態を先に取得し、誤ったpath/状態では以後を開始しない
      */
     checkpoint(executor)?;
+    observe(OperationUpdate::Stage(ProcessingStage::Reconcile));
     let meta = executor.client.read_meta(id, path).await.map_err(wiki)?;
     observation.details.lock_observed = Some(meta.locked());
     observation.deleted = meta.deleted();
@@ -133,23 +136,27 @@ async fn check_delete(executor: &Executor, index: usize, id: &PageId,
 /// * `id` - 旧確定ID
 /// * `failure` - 消してはならない元DELETE失敗
 /// * `known` - 旧ID/revision等の確定情報
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 警告と旧情報を持つ再作成許可、または元失敗と観測を持つ停止
 ///
 pub(in crate::executor) async fn after_delete(executor: &Executor,
     index: usize, id: &PageId, failure: ExecutorFailure,
-    mut known: KnownPageFacts) -> DeleteProgress
+    mut known: KnownPageFacts, observe: &mut StageObserver<'_>)
+    -> DeleteProgress
 {
     let complete_500 = matches!(&failure, ExecutorFailure::Wiki(value)
         if value.facts().status() == Some(500)
             && value.facts().kind() == FailureKind::Http);
     let mut observation = DeleteObservation::new();
+    observe(OperationUpdate::HandlingFailure(&failure,
+        ProcessingStage::Reconcile));
     /*
      * 照合失敗でも成功した旧削除/lock観測は残す
      */
     if let Err(auxiliary) = check_delete(executor, index, id,
-        &mut observation).await
+        &mut observation, observe).await
     {
         observation.details.auxiliary.push(auxiliary);
     }

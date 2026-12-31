@@ -340,7 +340,25 @@ impl FaultReport {
          * 出力先を分けて全行を解析し、欠落・件数も照合する
          */
         for line in lines { parser.result_line(line)?; }
-        for line in captured.stderr.lines() { parser.diagnostic_line(line)?; }
+        let mut diagnostics = captured.stderr.lines().peekable();
+        while let Some(line) = diagnostics.next() {
+            if line.starts_with("processing: ") {
+                ensure!(parser.causes.is_empty() && !parser.log_seen,
+                    "fault unexpected processing line");
+                check_processing_line(line, &parser.facts.pages)?;
+                continue;
+            }
+            if let Some(issue) = line.strip_prefix("operation_issue: ") {
+                ensure!(parser.causes.is_empty() && !parser.log_seen,
+                    "fault unexpected operation issue");
+                check_operation_issue(issue, &parser.facts.pages)?;
+                continue;
+            }
+            let connection = if line.starts_with("detail: ") {
+                diagnostics.next_if(|next| next.starts_with("connection: "))
+            } else { None };
+            parser.diagnostic_line(line, connection)?;
+        }
         parser.finish()?;
         Ok(Self { facts: parser.facts })
     }
@@ -543,6 +561,10 @@ impl Parser {
                 && self.facts.pages.is_empty() && path_valid(path),
                 "fault duplicate first failure");
             self.facts.first_failure = Some(path.into());
+        } else if let Some(message) = line.strip_prefix("結果: ") {
+            ensure!(message.split_once(" : ").is_some_and(|(input, text)|
+                input.starts_with("root/") && !text.is_empty()),
+                "fault page result message");
         } else if line.starts_with("page=") {
             self.add_page(line)?;
         } else if let Some(value) = line.strip_prefix("recovery: ") {
@@ -700,14 +722,25 @@ impl Parser {
     /// # 引数
     /// * `line` - 表示しない診断行
     ///
+    /// * `connection` - 直後の接続診断行
     /// # 戻り値
     /// 診断の完全解析結果
     ///
-    fn diagnostic_line(&mut self, line: &str) -> Result<()> {
+    fn diagnostic_line(&mut self, line: &str, connection: Option<&str>)
+        -> Result<()>
+    {
         /*
          * causeの再帰表示は直前詳細のcauseとだけ照合する
          */
-        if line.starts_with("detail: ") { return self.add_detail(line); }
+        if let Some(message) = line.strip_prefix("診断: ") {
+            ensure!(message.split_once(" : ").is_some_and(|(input, text)|
+                input.starts_with("root/") && !text.is_empty()),
+                "fault page diagnostic message");
+            return Ok(());
+        }
+        if line.starts_with("detail: ") {
+            return self.add_detail(line, connection);
+        }
         ensure!(self.causes.is_empty(), "fault missing stored cause");
         if let Some(value) = line.strip_prefix("warning: page=") {
             self.add_warning(value)?;
@@ -823,25 +856,32 @@ impl Parser {
     /// # 引数
     /// * `line` - 非表示の詳細行
     ///
+    /// * `connection` - 直後の接続診断行
     /// # 戻り値
     /// 元事実を失わないrole別登録結果
     ///
-    fn add_detail(&mut self, line: &str) -> Result<()> {
+    fn add_detail(&mut self, line: &str, connection: Option<&str>)
+        -> Result<()>
+    {
         /*
          * 既知ページ・roleと再帰可能な有限詳細を読む
          */
         let (head, payload) = line.split_once(" facts=")
             .ok_or_else(|| anyhow!("fault detail fields"))?;
-        let values = fields(head.strip_prefix("detail: ").unwrap_or(""),
-            &["page", "role"])?;
+        let head = head.strip_prefix("detail: ").unwrap_or("");
+        let values = fields(head, &["page", "role"])?;
         if values[0] == "global" || values[1] == "global" {
             ensure!(values[0] == "global" && values[1] == "global",
                 "fault global detail role");
+            ensure!(connection.is_none(), "fault global connection diagnosis");
             return self.add_global_detail(payload);
         }
         let index = self.index(values[0])?;
         let role = finite(values[1], &ROLES)?;
         let detail = parse_detail(payload, 0)?;
+        if let Some(line) = connection {
+            check_connection(line, head, &detail)?;
+        }
         if role == "stored_cause" {
             ensure!(self.cause_page == Some(index)
                 && self.causes.first() == Some(&detail),
@@ -1090,6 +1130,66 @@ fn stage(value: &str) -> Result<String> {
 }
 
 ///
+/// 詳細経過を既知のページと有限の表示形式に限定する。
+///
+/// # 引数
+/// * `line` - 標準エラー出力の詳細経過
+/// * `pages` - 最終レポートで確認したページ
+///
+/// # 戻り値
+/// 既知のページについて許可された経過行なら成功。
+///
+fn check_processing_line(line: &str, pages: &[PageExpectation]) -> Result<()> {
+    let (path, event) = line.strip_prefix("processing: page=")
+        .and_then(|value| value.split_once(' '))
+        .ok_or_else(|| anyhow!("fault processing line"))?;
+    ensure!(pages.iter().any(|page| page.path == path),
+        "fault processing path");
+    /*
+     * 経過は最終レポートの診断や警告には加算しない
+     */
+    match event {
+        "event=start" => Ok(()),
+        value if value.starts_with("stage=") => stage(&value["stage=".len()..])
+            .map(|_| ()),
+        value if value.starts_with("outcome=Failed stage=") =>
+            stage(&value["outcome=Failed stage=".len()..]).map(|_| ()),
+        value => {
+            let completion = value.strip_prefix(
+                "outcome=AppliedWithWarning completion=")
+                .or_else(|| value.strip_prefix("outcome="))
+                .ok_or_else(|| anyhow!("fault processing event"))?;
+            finite(completion, &["Created", "Updated", "Recreated",
+                "SkippedIdentical"]).map(|_| ())
+        }
+    }
+}
+
+///
+/// 再照合や解除に先立つ異常通知の閉じた形式を検証する。
+///
+/// # 引数
+/// * `issue` - 先行する異常通知
+/// * `pages` - 最終レポートの既知ページ
+///
+/// # 戻り値
+/// パス・段階・応答コードが正規形なら成功。
+///
+fn check_operation_issue(issue: &str, pages: &[PageExpectation]) -> Result<()> {
+    let values = fields(issue, &["page", "stage", "status", "next"])?;
+    ensure!(pages.iter().any(|page| page.path == values[0]),
+        "fault issue path");
+    stage(values[1])?;
+    optional(values[2], |value| {
+        let code = number(Some(value))?;
+        ensure!((100..=599).contains(&code), "fault issue status");
+        Ok(code)
+    })?;
+    finite(values[3], &["Reconcile", "ReleaseLock"])?;
+    Ok(())
+}
+
+///
 /// 再照合状態を検証する。
 ///
 /// # 引数
@@ -1303,7 +1403,9 @@ fn global_error(value: &str) -> Result<String> {
         return Ok(format!("category={} stage={}", category(kind)?,
             stage(at)?));
     }
-    finite(value, &["入力検証に失敗しました",
+    finite(value, &["ZIPの構造が不正です。",
+        "入力ソースのエントリ名が重複しています。",
+        "投入対象のページ数が上限を超えています（max_pages）。",
         "コマンドライン引数が不正です。--helpを確認してください",
         "実行処理はまだ利用できません"])
 }
@@ -1418,6 +1520,33 @@ fn debug_struct<'a>(value: &'a str, name: &str, names: &[&str])
         part.strip_prefix(&format!("{name}: "))
             .ok_or_else(|| anyhow!("fault detail field name"))
     }).collect()
+}
+
+///
+/// 障害fixtureで許す接続文言を直前の詳細と照合する。
+/// # 引数
+/// * `line` - 接続診断行
+/// * `head` - 直前詳細のpageとrole
+/// * `detail` - 直前詳細から解析済みの観測
+/// # 戻り値
+/// 同一の対象と役割に対する既知の文言なら成功。
+///
+fn check_connection(line: &str, head: &str, detail: &DetailExpectation)
+    -> Result<()>
+{
+    /*
+     * 制御fixtureはWikiの応答前切断と共有期限だけを起こす
+     */
+    ensure!(detail.origin == "Wiki" && detail.sent.as_deref() == Some("Started")
+        && detail.status.is_none(), "fault unexpected connection diagnosis");
+    let message = match detail.kind.as_str() {
+        "Transport" => "Wikiとの通信に失敗し、HTTP応答を確認できませんでした。",
+        "Deadline" => "Wikiからの応答を確認する前に処理期限に達しました。",
+        _ => return Err(anyhow!("fault connection diagnosis kind")),
+    };
+    ensure!(line == format!("connection: {head} {message}"),
+        "fault connection diagnosis text or role");
+    Ok(())
 }
 
 ///
@@ -1642,6 +1771,16 @@ pub(crate) fn verify_finite_parser() -> Result<()> {
     let expected = FaultExpectation::new(3, true, [0, 0, 1, 0, 1, 0, 0])
         .page(page);
     report.expect(&expected)?;
+    let mut processing = synthetic_warning();
+    let diagnostics = processing.stderr;
+    processing.stderr = format!("processing: page=/fixture/a event=start\n\
+        processing: page=/fixture/a stage=PutSource\n\
+        processing: page=/fixture/a outcome=AppliedWithWarning completion=Updated\n\
+        {diagnostics}");
+    FaultReport::parse(&processing)?.expect(&expected)?;
+    processing.stderr = format!(
+        "processing: page=/fixture/a stage=unknown\n{diagnostics}");
+    ensure!(FaultReport::parse(&processing).is_err(), "fault processing grammar");
     ensure!(!report.safe_record().contains("/fixture")
         && !report.safe_record().contains("a.md"), "fault record identity");
     let mut wrong = expected.clone();
@@ -1723,6 +1862,8 @@ fn verify_global_stop() -> Result<()> {
                 "origin: Wiki, operation: Some(DeletePage), kind: Deadline, ",
                 "stage: Some(DeleteOld), sent: Some(Started), status: None, ",
                 "diagnostics: None, cause: None }\n",
+                "connection: page=/fixture/a role=primary ",
+                "Wikiからの応答を確認する前に処理期限に達しました。\n",
                 "error: page=/fixture/a category=Deadline stage=DeleteOld\n",
                 "error: category=Deadline stage=Preflight\n"), global) };
     let mut first = PageExpectation::new("/fixture/a", "Zip:a.md",
@@ -1743,6 +1884,26 @@ fn verify_global_stop() -> Result<()> {
     ensure!(report.safe_record().contains("role=global origin=Local")
         && !report.safe_record().contains("/fixture"),
         "fault global safe record");
+    /*
+     * 文言、直前詳細のrole、元の応答観測との関連を検査する
+     */
+    let connection = concat!("connection: page=/fixture/a role=primary ",
+        "Wikiからの応答を確認する前に処理期限に達しました。\n");
+    for stderr in [
+        captured.stderr.replace(connection, &connection.repeat(2)),
+        captured.stderr.replace("connection: page=/fixture/a role=primary",
+            "connection: page=/fixture/b role=primary"),
+        captured.stderr.replace("connection: page=/fixture/a role=primary",
+            "connection: page=/fixture/a role=auxiliary"),
+        captured.stderr.replace("Wikiからの応答を確認する前に処理期限に達しました。",
+            "unrecognized diagnosis"),
+        captured.stderr.replacen("status: None", "status: Some(500)", 1),
+    ] {
+        let invalid = Captured { code: captured.code,
+            stdout: captured.stdout.clone(), stderr };
+        ensure!(FaultReport::parse(&invalid).is_err(),
+            "fault invalid connection diagnosis accepted");
+    }
     /*
      * 全体詳細を捨てず、欠落と未知/重複/誤roleを検出する
      */

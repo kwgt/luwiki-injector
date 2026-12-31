@@ -29,7 +29,7 @@ const CHANNEL_CAPACITY: usize = 1;
 ///
 pub(super) enum Job {
     Id, CreatedId, Metadata { id: PageId, expected: PagePath },
-    Body(PageId), Error, Discard,
+    Body(PageId), Error, Discard, Hello,
 }
 
 ///
@@ -191,6 +191,15 @@ fn work(mut input: ChannelReader, job: Job, stop: StopContext)
                 .map(Received::Json),
         Job::Error => json::parse(input, Purpose::Error, stop)
             .map(Received::Json),
+        Job::Hello => {
+            let mut hello = [0; 5];
+            let mut extra = [0; 1];
+            input.read_exact(&mut hello).map_err(|_| FailureKind::Protocol)?;
+            let count = input.read(&mut extra)
+                .map_err(|_| FailureKind::Protocol)?;
+            if &hello == b"hello" && count == 0 { Ok(Received::Empty) }
+            else { Err(FailureKind::Protocol) }
+        }
         Job::Discard => {
             /*
              * lookupの404/410でもHTTP EOFと共有停止を検査する

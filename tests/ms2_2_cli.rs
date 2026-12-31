@@ -122,7 +122,8 @@ fn valid_input_reaches_run_and_keeps_warning_safe() {
     assert_eq!(server.inspect(|requests| requests.len()), 1);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
-    assert!(stderr.contains("category=Http(503)"));
+    assert!(stderr.contains("root/page.md : ページの照会"));
+    assert!(stderr.contains("HTTP 503"));
     assert!(stderr.contains("warning:"));
     assert!(!stderr.contains("unique-secret"));
 }

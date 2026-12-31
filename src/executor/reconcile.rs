@@ -20,7 +20,7 @@ pub(super) use self::delete::{DeleteProgress, after_delete, eligible_delete};
 
 mod delete;
 
-use super::Executor;
+use super::{Executor, OperationUpdate, StageObserver};
 use super::compare::{BodyRelation, compare_planned_at};
 use super::types::{Completion, ExecutorFailure, KnownPageFacts, OperationRecord,
     PageDetails, PageStep, StopReason};
@@ -119,12 +119,14 @@ fn wiki(failure: WikiFailure) -> ExecutorFailure {
 /// * `index` - 成立計画内の位置
 /// * `id` - PUT前から確定した対象ID
 /// * `observation` - 成功した部分観測だけを残す受け手
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 観測完了、または元PUTを置き換えない補助失敗
 ///
 async fn check_put(executor: &Executor, index: usize, id: &PageId,
-    observation: &mut PutObservation) -> Result<(), ExecutorFailure>
+    observation: &mut PutObservation, observe: &mut StageObserver<'_>)
+    -> Result<(), ExecutorFailure>
 {
     let stage = ProcessingStage::Reconcile;
     let page = executor.plan.pages().get(index).ok_or_else(||
@@ -134,6 +136,7 @@ async fn check_put(executor: &Executor, index: usize, id: &PageId,
      * 有効pathが同じ既知IDを示す場合だけmetadataへ進む
      */
     checkpoint(executor)?;
+    observe(OperationUpdate::Stage(stage));
     let found = executor.client.lookup(path).await.map_err(wiki)?;
     let same_id = matches!(&found,
         LookupResult::Found(found) if found == id);
@@ -216,17 +219,20 @@ fn keep_warning(failure: ExecutorFailure, details: &mut PageDetails) {
 /// * `failure` - 元PUT失敗。正常応答へ偽装しない。
 /// * `completion` - Create/Update/Recreateの由来
 /// * `known` - 旧情報と確定新ID
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 元主失敗か警告付き適用。draft/不確定leaseを解除しない。
 ///
 pub(super) async fn after_put(executor: &Executor, index: usize,
     id: &PageId, failure: ExecutorFailure, completion: Completion,
-    mut known: KnownPageFacts) -> PageStep
+    mut known: KnownPageFacts, observe: &mut StageObserver<'_>) -> PageStep
 {
     if !eligible(&failure) { return PageStep::failed(failure, known, None); }
+    observe(OperationUpdate::HandlingFailure(&failure,
+        ProcessingStage::Reconcile));
     let mut observation = PutObservation::new();
-    observation.failure = check_put(executor, index, id, &mut observation)
+    observation.failure = check_put(executor, index, id, &mut observation, observe)
         .await.err();
     let mut details = PageDetails { observed: observation.observed,
         lock_observed: observation.locked, path_observed: observation.path,

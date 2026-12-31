@@ -205,7 +205,7 @@ pub(crate) fn operation_evidence(failure: WikiFailure,
      * 元の詳細操作は失敗へ残し、既存警告への投影先だけを選ぶ
      */
     let operation = match failure.operation() {
-        WikiOperation::Initialize => return None,
+        WikiOperation::Initialize | WikiOperation::CheckAuth => return None,
         WikiOperation::Lookup | WikiOperation::ReadSource
             | WikiOperation::ReadMeta => Operation::Lookup,
         WikiOperation::CreateDraft => Operation::Post,

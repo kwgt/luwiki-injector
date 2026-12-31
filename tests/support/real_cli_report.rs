@@ -51,7 +51,14 @@ impl Captured {
     pub(crate) fn safe_startup(&self) -> String {
         let error = unique_line(&self.stderr, "error: ");
         let kind = match error {
-            Some("error: 入力検証に失敗しました") => "InputValidation",
+            Some("error: 入力ソースの最上位に root/ がありません。"
+                | "error: 投入対象のページ数が上限を超えています（max_pages）。"
+                | "error: 指定されたGitHubリポジトリを見つけられませんでした。") =>
+                "InputValidation",
+            Some("error: GitHubへの認証に失敗しました。GITHUB_TOKENを確認してください。"
+                | "error: リモートGitリポジトリの取得に失敗しました。"
+                | "error: 入力ソースの取得または検証中に処理期限に達しました。") =>
+                "Execution",
             Some("error: コマンドライン引数が不正です。--helpを確認してください")
                 => "CliArguments",
             Some(line) if collection_diagnostic(line) => "Collection",

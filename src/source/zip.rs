@@ -79,9 +79,6 @@ pub(super) fn acquire(path: &Path, limits: AcquisitionLimits,
             EntryKind::Directory
         } else { EntryKind::File };
         validate_name(&entry.name, kind)?;
-        if !entry.name.is_ascii() && entry.flags & (1 << 11) == 0 {
-            return Err(SourceError::InvalidUtf8);
-        }
         kinds.push(kind);
     }
 

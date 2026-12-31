@@ -55,13 +55,21 @@ struct RawArgs {
     #[arg(short = 'p', long, value_name = "PAGE-PATH")]
     prefix: Option<String>,
 
-    /// 既存ページとの衝突時の動作
+    /// 衝突時の動作（error、update、overwrite、version_compare、vercomp）
     #[arg(short = 'm', long, value_name = "MODE")]
     mode: Option<String>,
 
     /// ページソースの種別
     #[arg(short = 's', long, value_name = "TYPE")]
     source_type: Option<String>,
+
+    /// Wikiの追加信頼ルートを収めたPEMファイル
+    #[arg(short = 'b', long, value_name = "FILE")]
+    wiki_cert_bundle: Option<OsString>,
+
+    /// Wikiアクセス時の検証エラーを無視
+    #[arg(short = 'k', long = "insecure")]
+    insecure: bool,
 
     /// Wiki認証用Bearerトークン
     #[arg(short = 't', long, value_name = "TOKEN")]
@@ -91,6 +99,10 @@ struct RawArgs {
     #[arg(long)]
     worktree: bool,
 
+    /// 処理経過と最終結果を詳しく表示
+    #[arg(long)]
+    verbose: bool,
+
     /// プログラムのバージョンを表示
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
@@ -107,6 +119,9 @@ pub(crate) struct CliInput {
     pub(crate) prefix: Option<String>,
     pub(crate) mode: Option<String>,
     pub(crate) source_type: Option<String>,
+    /// 採用候補の証明書束ファイル
+    pub(crate) wiki_cert_bundle: Option<PathBuf>,
+    pub(crate) insecure: bool,
     pub(crate) token: Option<Secret>,
     pub(crate) user: Option<Secret>,
     pub(crate) password: Option<Secret>,
@@ -114,6 +129,8 @@ pub(crate) struct CliInput {
     pub(crate) tag: Option<String>,
     pub(crate) commit: Option<String>,
     pub(crate) worktree: bool,
+    /// 詳細表示の指定。
+    pub(crate) verbose: bool,
 }
 
 impl From<RawArgs> for CliInput {
@@ -137,6 +154,8 @@ impl From<RawArgs> for CliInput {
             prefix: args.prefix,
             mode: args.mode,
             source_type: args.source_type,
+            wiki_cert_bundle: args.wiki_cert_bundle.map(PathBuf::from),
+            insecure: args.insecure,
             token: args.token.map(Secret::new),
             user: args.user.map(Secret::new),
             password: args.password.map(Secret::new),
@@ -144,6 +163,7 @@ impl From<RawArgs> for CliInput {
             tag: args.tag,
             commit: args.commit,
             worktree: args.worktree,
+            verbose: args.verbose,
         }
     }
 }
@@ -172,6 +192,7 @@ impl fmt::Debug for CliInput {
             .field("config_path", &self.config_path.is_some())
             .field("prefix", &self.prefix.is_some())
             .field("mode", &self.mode.is_some())
+            .field("insecure", &self.insecure)
             .field("source_type", &self.source_type.is_some())
             .field("token", &self.token.is_some())
             .field("user", &self.user.is_some())
@@ -180,6 +201,7 @@ impl fmt::Debug for CliInput {
             .field("tag", &self.tag.is_some())
             .field("commit", &self.commit.is_some())
             .field("worktree", &self.worktree)
+            .field("verbose", &self.verbose)
             .finish()
     }
 }
@@ -367,20 +389,21 @@ pub(crate) enum ParseOutcome {
 /// 正常表示を先に返し、収集・検証失敗時も安全な警告を残す。
 ///
 /// # 戻り値
-/// 未検証入力、正常な表示要求、または値を含まない構文エラー
+/// 引数収集の結果と、解析済みの詳細表示指定。
 ///
-pub(crate) fn parse() -> CollectedOutcome {
+pub(crate) fn parse() -> (CollectedOutcome, bool) {
     /*
      * helpとversionは環境・設定を読む前に返す
      */
     match parse_from(std::env::args_os()) {
         ParseOutcome::Input(cli) => {
             /*
-             * 収集失敗時もCLI秘密指定という事実だけを残す
+             * 設定解決前に表示指定とCLI秘密指定の有無を取り出す
              */
+            let verbose = cli.verbose;
             let cli_secret = cli.token.is_some() || cli.user.is_some()
                 || cli.password.is_some();
-            match collect(cli) {
+            let outcome = match collect(cli) {
                 Ok(input) => {
                     let warnings = resolve::startup_warnings(&input);
                     match resolve::resolve(input) {
@@ -395,11 +418,12 @@ pub(crate) fn parse() -> CollectedOutcome {
                         vec![resolve::Warning::CliSecret]
                     } else { Vec::new() },
                 },
-            }
+            };
+            (outcome, verbose)
         }
-        ParseOutcome::Help(text) => CollectedOutcome::Help(text),
-        ParseOutcome::Version(text) => CollectedOutcome::Version(text),
-        ParseOutcome::Invalid => CollectedOutcome::Invalid,
+        ParseOutcome::Help(text) => (CollectedOutcome::Help(text), false),
+        ParseOutcome::Version(text) => (CollectedOutcome::Version(text), false),
+        ParseOutcome::Invalid => (CollectedOutcome::Invalid, false),
     }
 }
 
@@ -661,6 +685,8 @@ mod tests {
         assert!(help.contains("PAGE-SOURCE"));
         assert!(help.contains("TARGET-SERVER"));
         assert!(help.contains("--password"));
+        assert!(help.contains("version_compare"));
+        assert!(help.contains("vercomp"));
         assert!(!help.contains("--target "));
         assert!(version.contains(env!("CARGO_PKG_VERSION")));
     }

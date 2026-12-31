@@ -174,7 +174,7 @@ impl Case {
         file.write_all(document.as_bytes())
             .map_err(|_| anyhow!("fault config write"))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_luwiki-injector"));
-        command.arg("--config-path").arg(config)
+        command.args(["--verbose", "--config-path"]).arg(config)
             .args(["--prefix", &self.prefix, "--mode", mode,
                 "--source-type", "zip"])
             .arg(input).stdin(Stdio::null())
@@ -716,7 +716,12 @@ async fn invalid_inputs() -> Result<()> {
         let (_, _, report) = run(&case, relay, &input, "error", false,
             variant == 2).await?;
         let mut expected = FaultExpectation::new(2, false, [0; 7]);
-        expected.global_errors.push("入力検証に失敗しました".to_owned());
+        let reason = match variant {
+            0 => "ZIPの構造が不正です。",
+            1 => "入力ソースのエントリ名が重複しています。",
+            _ => "投入対象のページ数が上限を超えています（max_pages）。",
+        };
+        expected.global_errors.push(reason.to_owned());
         report.expect(&expected)?;
     }
     Ok(())
@@ -820,6 +825,24 @@ fn stopped(case: &Case, first: PageExpectation, warnings: u64)
     let mut expected = FaultExpectation::new(1, true,
         [0, 0, 0, 0, warnings, 1, 1]).page(first)
         .page(page(case, 1, "NotExecuted", "Preflight"));
+    expected.first_failure = Some(case.path(0));
+    expected
+}
+
+///
+/// 最初のページが拒否され、次のページが作成された結果。
+/// # 引数
+/// * `case` - 対象case
+/// * `first` - 先頭ページの失敗
+/// * `later` - 作成済み後続ページの確定ID
+/// # 戻り値
+/// ページごとの結果と終了コードの期待値。
+///
+fn continued_after_refusal(case: &Case, first: PageExpectation, later: &str)
+    -> FaultExpectation
+{
+    let mut expected = FaultExpectation::new(1, true, [1, 0, 0, 0, 1, 1, 0])
+        .page(first).page(created(case, 1, later));
     expected.first_failure = Some(case.path(0));
     expected
 }
@@ -943,13 +966,13 @@ async fn initial_post_cases() -> Result<()> {
 }
 
 ///
-/// DELETE500後の再作成七分岐を個別に停止させる。
+/// DELETE500後の再作成七分岐で継続と停止を照合する。
 ///
 /// # 概要
 /// POST拒否/喪失/不正lock/不完JSON、renew失敗、PUT400/照合失敗。
 ///
 /// # 戻り値
-/// 先行警告、旧情報、確定新ID範囲と未実行の一致。
+/// 先行警告、旧情報、確定新ID範囲と後続結果の一致。
 ///
 async fn recreation_cases() -> Result<()> {
     for variant in 0..7 {
@@ -999,6 +1022,11 @@ async fn recreation_cases() -> Result<()> {
                 ("PutSource", "PutSource", "Http", Some(status), true)
             }
         };
+        if variant == 0 {
+            let (later_rows, later_replies) = creation(1, LATER, BODY1);
+            rows.extend(later_rows);
+            replies.extend(later_replies);
+        }
         let relay = Relay::scripted(case.plan(2, Some(OLD), rows,
             Vec::new()), replies)?;
         let (_, _, report) = run(&case, relay, &input, "overwrite", false,
@@ -1023,7 +1051,10 @@ async fn recreation_cases() -> Result<()> {
             first.auxiliary.push(detail("Lookup", "Http", "Reconcile",
                 Some(503), None));
         }
-        report.expect(&stopped(&case, first, 1))?;
+        let expected = if variant == 0 {
+            continued_after_refusal(&case, first, LATER)
+        } else { stopped(&case, first, 1) };
+        report.expect(&expected)?;
     }
     Ok(())
 }
@@ -1813,7 +1844,9 @@ fn real_delete_plan(case: &Case, number: u8) -> (Vec<Row>, Vec<Fault>) {
                         .statuses(if number == 12 { &[400] } else { &[204] }));
                 }
             }
-            if number == 6 { rows.extend(creation(1, LATER, BODY1).0); }
+            if matches!(number, 6 | 11) {
+                rows.extend(creation(1, LATER, BODY1).0);
+            }
         }
         _ => {}
     }
@@ -1891,12 +1924,15 @@ async fn real_delete(environment: &Environment, number: u8) -> Result<()> {
     if number == 6 {
         let id = new.as_deref().ok_or_else(|| anyhow!("fault new ID"))?;
         active_page(&mut observer, &case, 0, id, BODY1).await?;
+    } else if number != 10 {
+        missing(&mut observer, &case, 0).await?;
+    }
+    if matches!(number, 6 | 11) {
         let later = draft(&report, &case, 1)?;
         ensure!(evidence.created_id(1) == Some(later.as_str()),
             "fault later ID evidence");
         active_page(&mut observer, &case, 1, &later, BODY1).await?;
     } else if number != 10 {
-        missing(&mut observer, &case, 0).await?;
         missing(&mut observer, &case, 1).await?;
     }
     /*
@@ -1974,7 +2010,9 @@ fn delete_result(case: &Case, number: u8, old: &Seed, new: Option<&str>,
     first.warnings.push(warning(true, if number == 8 { None }
         else { Some(500) }, if number == 7 { "Protocol" }
         else if number == 8 { "Transport" } else { "Http" }, &old.id));
-    Ok(stopped(case, first, 1))
+    if number == 11 {
+        Ok(continued_after_refusal(case, first, &draft(report, case, 1)?))
+    } else { Ok(stopped(case, first, 1)) }
 }
 
 ///

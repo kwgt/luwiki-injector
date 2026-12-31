@@ -504,7 +504,7 @@ fn rejects_unsafe_commit_entries_before_checkout() {
      * 禁止entryを持つcommitを一時repoへ作る
      */
     for error in [SourceError::Symlink, SourceError::Submodule,
-        SourceError::InvalidPath]
+        SourceError::EntryWhitespace]
     {
         let origin = GitFixture::new();
         match error {

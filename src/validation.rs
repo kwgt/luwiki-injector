@@ -47,10 +47,23 @@ impl ValidationError {
     /// 取得境界の分類、またはWiki変更前の入力エラー
     ///
     pub(crate) fn into_failure(self) -> Failure {
-        match self {
-            Self::Source(error) => error.into_failure(),
-            _ => Failure::Input,
-        }
+        Failure::Input(match self {
+            Self::Source(error) => return error.into_failure(),
+            Self::MissingRoot => "入力ソースの最上位に root/ がありません。",
+            Self::InvalidRoot => "入力ソースの root がディレクトリではありません。",
+            Self::InvalidPrefix => "投入先のページプレフィクスが不正です。",
+            Self::EmptyName => "拡張子 .md を除くと名前が空になるファイルがあります。",
+            Self::RawDuplicate => "入力ソースのエントリ名が重複しています。",
+            Self::TargetDuplicate => "同じWikiパスに対応する入力ページが複数あります。",
+            Self::PageLimit =>
+                "投入対象のページ数が上限を超えています（max_pages）。",
+            Self::ReferenceMismatch => "入力エントリと取得時の参照が一致しません。",
+            Self::BodyUtf8 => "入力Markdownの本文にUTF-8として不正なデータがあります。",
+            Self::BodyReplacement =>
+                "入力Markdownの本文にUnicode置換文字（U+FFFD）が含まれています。",
+            Self::BodyLimit =>
+                "入力Markdownの本文サイズが上限を超えています（max_page_bytes）。",
+        })
     }
 
     ///

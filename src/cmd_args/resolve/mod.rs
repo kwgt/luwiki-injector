@@ -9,6 +9,7 @@
 //!
 
 mod auth;
+mod cert_bundle;
 mod settings;
 pub(crate) mod source;
 mod warnings;
@@ -27,6 +28,8 @@ use crate::secret::Secret;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ValidationError {
     Url,
+    /// 採用された設定名と証明書束の失敗区分。
+    CertBundle(&'static str, &'static str),
     Prefix,
     Mode,
     Limit(&'static str),
@@ -61,6 +64,9 @@ impl fmt::Display for ValidationError {
          * 許可された項目名を伴う失敗を固定文へ写す
          */
         match self {
+            Self::CertBundle(name, reason) => {
+                write!(formatter, "{name}　{reason}")
+            }
             Self::Limit(name) => write!(formatter, "{name}が許容範囲外です"),
             Self::EmptyCredential(name) => {
                 write!(formatter, "{name}が空です")
@@ -96,6 +102,8 @@ pub(crate) enum Mode {
     Error,
     Update,
     Overwrite,
+    /// front matterの版に基づき既存ページを更新する。
+    VersionCompare,
 }
 
 ///
@@ -120,6 +128,9 @@ pub(crate) struct RunLimits {
 #[allow(dead_code)]
 pub(crate) struct RunSettings {
     pub(crate) target: Url,
+    /// Wikiクライアントへ渡す検証済みDER証明書。
+    pub(crate) cert_bundle: Vec<rustls::pki_types::CertificateDer<'static>>,
+    pub(crate) insecure: bool,
     pub(crate) prefix: String,
     pub(crate) mode: Mode,
     pub(crate) limits: RunLimits,

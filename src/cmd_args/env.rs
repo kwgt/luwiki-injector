@@ -8,7 +8,9 @@
 //! 設定に使用する環境変数を収集するモジュール
 //!
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::secret::Secret;
 
@@ -45,6 +47,8 @@ impl fmt::Display for EnvironmentError {
 #[allow(dead_code)]
 pub(super) struct EnvironmentInput {
     pub(super) url: Option<String>,
+    /// 採用候補の証明書束ファイル
+    pub(super) cert_bundle: Option<PathBuf>,
     pub(super) token: Option<Secret>,
     pub(super) user: Option<Secret>,
     pub(super) password: Option<Secret>,
@@ -59,13 +63,7 @@ impl EnvironmentInput {
     /// 未検証の環境入力。非Unicode値は安全なエラーになる。
     ///
     pub(super) fn collect() -> Result<Self, EnvironmentError> {
-        Self::collect_with(|name| match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                Err(EnvironmentError::NotUnicode(name))
-            }
-        })
+        Self::collect_os(|name| Ok(std::env::var_os(name)))
     }
 
     ///
@@ -77,19 +75,41 @@ impl EnvironmentInput {
     /// # 戻り値
     /// 各項目の指定有無を保持する未検証入力
     ///
+    #[cfg(test)]
     pub(super) fn collect_with<F>(mut get: F) -> Result<Self, EnvironmentError>
     where
         F: FnMut(&'static str) -> Result<Option<String>, EnvironmentError>,
     {
+        Self::collect_os(|name| get(name).map(|value| value.map(Into::into)))
+    }
+
+    ///
+    /// パスをOS文字列のまま保持し、文字列設定をUTF-8に変換する。
+    /// # 引数
+    /// * `get` - 環境変数の取得関数
+    /// # 戻り値
+    /// 未検証の環境入力、または値を含めないエラー
+    ///
+    fn collect_os(
+        mut get: impl FnMut(&'static str)
+            -> Result<Option<OsString>, EnvironmentError>,
+    ) -> Result<Self, EnvironmentError> {
         /*
-         * Wiki認証とGitHub認証を別の値として保持する
+         * ファイル名と文字列設定を区別する
          */
+        let cert_bundle = get("LUWIKI_CERT_BUNDLE")?.map(PathBuf::from);
+        let mut get_text = |name| {
+            get(name)?.map(|value| value.into_string()
+                .map_err(|_| EnvironmentError::NotUnicode(name)))
+                .transpose()
+        };
         Ok(Self {
-            url: get("LUWIKI_URL")?,
-            token: get("LUWIKI_TOKEN")?.map(Secret::new),
-            user: get("LUWIKI_USER")?.map(Secret::new),
-            password: get("LUWIKI_PASSWORD")?.map(Secret::new),
-            github_token: get("GITHUB_TOKEN")?.map(Secret::new),
+            url: get_text("LUWIKI_URL")?,
+            cert_bundle,
+            token: get_text("LUWIKI_TOKEN")?.map(Secret::new),
+            user: get_text("LUWIKI_USER")?.map(Secret::new),
+            password: get_text("LUWIKI_PASSWORD")?.map(Secret::new),
+            github_token: get_text("GITHUB_TOKEN")?.map(Secret::new),
         })
     }
 }

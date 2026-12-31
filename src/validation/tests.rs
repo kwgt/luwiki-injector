@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::report::types::{FailureCategory, ProcessingStage, SourceKind};
+use crate::report::types::{FailureCategory, SourceKind};
 
 use super::*;
 
@@ -426,7 +426,7 @@ fn maps_validation_failures_to_report_contract() {
         ValidationError::PageLimit, ValidationError::ReferenceMismatch,
         ValidationError::Source(SourceError::InvalidUtf8),
     ] {
-        assert!(matches!(error.into_failure(), Failure::Input));
+        assert!(matches!(error.into_failure(), Failure::Input(_)));
     }
     /*
      * Source由来の実行失敗は既存の分類を維持する
@@ -437,7 +437,7 @@ fn maps_validation_failures_to_report_contract() {
         (SourceError::Io, FailureCategory::Transport),
     ] {
         assert!(matches!(ValidationError::Source(error).into_failure(),
-            Failure::Execution { category, stage: ProcessingStage::Preflight }
+            Failure::SourceExecution { category, .. }
                 if category == expected));
     }
 }

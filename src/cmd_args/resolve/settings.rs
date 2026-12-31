@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::cmd_args::UnresolvedRunConfig;
 
-use super::{Mode, RunLimits, RunSettings, ValidationError};
+use super::{cert_bundle, Mode, RunLimits, RunSettings, ValidationError};
 
 ///
 /// 優先順位で採用した値だけを意味検証する。
@@ -49,8 +49,11 @@ pub(super) fn resolve(input: &UnresolvedRunConfig)
      * 選択された値だけを検証する
      */
     validate_prefix(prefix)?;
+    let target = validate_target(target)?;
     Ok(RunSettings {
-        target: validate_target(target)?,
+        cert_bundle: cert_bundle::resolve(input, &target)?,
+        insecure: input.cli.insecure,
+        target,
         prefix: prefix.to_owned(),
         mode: validate_mode(mode)?,
         limits: resolve_limits(input)?,
@@ -127,13 +130,14 @@ fn validate_prefix(value: &str) -> Result<(), ValidationError> {
 /// * `value` - 採用されたモード
 ///
 /// # 戻り値
-/// 仕様上の三つのモード、または不正値エラー
+/// 設定済みの衝突モード、または不正値エラー
 ///
 fn validate_mode(value: &str) -> Result<Mode, ValidationError> {
     match value {
         "error" => Ok(Mode::Error),
         "update" => Ok(Mode::Update),
         "overwrite" => Ok(Mode::Overwrite),
+        "version_compare" | "vercomp" => Ok(Mode::VersionCompare),
         _ => Err(ValidationError::Mode),
     }
 }

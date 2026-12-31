@@ -137,7 +137,7 @@ def run(args, record):
         environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                        "RUST_LOG": "trace", "LUWIKI_USER": "synthetic-user",
                        "XDG_CONFIG_HOME": str(pathlib.Path(args.config).parent)}
-        command = [args.binary, "--config-path", args.config,
+        command = [args.binary, "--verbose", "--config-path", args.config,
                    "--prefix", "/fixture", "--mode", "update",
                    args.source, args.url]
         child = subprocess.Popen(command, stdin=slave, stdout=subprocess.PIPE,

@@ -17,7 +17,7 @@ use crate::report::types::PageId;
 ///
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WikiOperation {
-    Initialize, Lookup, ReadSource, ReadMeta, CreateDraft, AcquireLock,
+    Initialize, CheckAuth, Lookup, ReadSource, ReadMeta, CreateDraft, AcquireLock,
     RenewLock, ReleaseLock, PutSource, DeletePage,
 }
 
@@ -29,6 +29,31 @@ pub(crate) enum FailureKind {
     ContextMismatch, Preparation, Authentication, Http, Transport, Protocol,
     BodyUtf8, BodyReplacement, Io, Worker, Deadline, Cancelled,
     LockHeader, LockExpired, LeaseUnavailable, LeaseMismatch,
+}
+
+///
+/// 応答前の送信エラーから確定できた接続診断。
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionReason {
+    /// 接続先の名前解決に失敗した。
+    Dns,
+    /// TCP接続を拒否された。
+    Refused,
+    /// 下位層がタイムアウトを返した。
+    Timeout,
+    /// 証明書の発行元を信頼できない。
+    UntrustedIssuer,
+    /// 接続先の名前と証明書が一致しない。
+    NameMismatch,
+    /// 証明書の有効期限が切れている。
+    Expired,
+    /// 証明書の有効期間開始前。
+    NotYetValid,
+    /// その他の証明書検証エラー。
+    Certificate,
+    /// 通信失敗の詳細を確定できない。
+    Unknown,
 }
 
 ///
@@ -71,6 +96,8 @@ pub(crate) struct WikiFailure {
     status: Option<u16>,
     known_id: Option<PageId>,
     diagnostics: Option<Diagnostics>,
+    /// 応答前の送信エラーの安全な分類。
+    connection_reason: Option<ConnectionReason>,
 }
 
 impl WikiFailure {
@@ -91,7 +118,7 @@ impl WikiFailure {
         sent: SendState, status: Option<u16>, id: Option<&PageId>) -> Self
     {
         Self { operation, kind, sent, status, known_id: id.cloned(),
-            diagnostics: None }
+            diagnostics: None, connection_reason: None }
     }
 
     ///
@@ -108,6 +135,29 @@ impl WikiFailure {
     {
         self.diagnostics = diagnostics;
         self
+    }
+
+    ///
+    /// 応答前の送信エラーの分類を保持する。
+    /// # 引数
+    /// * `reason` - 下位型から判定した理由
+    /// # 戻り値
+    /// 理由を付加した失敗
+    ///
+    pub(super) fn with_connection_reason(mut self, reason: ConnectionReason)
+        -> Self
+    {
+        self.connection_reason = Some(reason);
+        self
+    }
+
+    ///
+    /// 応答前の送信エラーの分類を取得する。
+    /// # 戻り値
+    /// 有限の接続理由。対象外の場合はNone。
+    ///
+    pub(crate) fn connection_reason(&self) -> Option<ConnectionReason> {
+        self.connection_reason
     }
 
     ///

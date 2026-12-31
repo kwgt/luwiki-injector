@@ -21,7 +21,7 @@ use ::zip::ZipWriter;
 
 use crate::cmd_args::resolve::source::{GitSelector, LocalSelector, SourceSpec};
 use crate::report::{Failure, Report};
-use crate::report::types::{FailureCategory, ProcessingStage, SourceKind};
+use crate::report::types::{FailureCategory, SourceKind};
 use crate::secret::Secret;
 use crate::source::{EntryKind, SourceError, SourceSnapshot, StopContext};
 
@@ -264,6 +264,7 @@ fn all_source_errors_map_to_safe_report_and_exit_contract() {
      * 入力構造・参照・上限の不正は2で終了する
      */
     for error in [SourceError::InvalidPath, SourceError::InvalidUtf8,
+        SourceError::EntryWhitespace,
         SourceError::Symlink, SourceError::Submodule, SourceError::InvalidGit,
         SourceError::RefNotFound, SourceError::ZipStructure,
         SourceError::ZipUnsupported, SourceError::Duplicate,
@@ -271,7 +272,7 @@ fn all_source_errors_map_to_safe_report_and_exit_contract() {
         SourceError::GitHubIdentity]
     {
         let failure = error.into_failure();
-        assert!(matches!(failure, Failure::Input));
+        assert!(matches!(failure, Failure::Input(_)));
         let mut report = Report::preflight();
         report.fail(failure);
         assert!(report.exit_code() == 2);
@@ -295,8 +296,8 @@ fn all_source_errors_map_to_safe_report_and_exit_contract() {
         (SourceError::NotAvailable, FailureCategory::ExecutionUnavailable)]
     {
         let failure = error.into_failure();
-        assert!(matches!(failure, Failure::Execution {
-            category: actual, stage: ProcessingStage::Preflight,
+        assert!(matches!(failure, Failure::SourceExecution {
+            category: actual, ..
         } if actual == category));
         let mut report = Report::preflight();
         report.fail(failure);

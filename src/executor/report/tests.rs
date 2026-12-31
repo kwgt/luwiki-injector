@@ -232,7 +232,7 @@ async fn delete_warning_survives_recreation_failure_and_startup_warning() {
     let shared = stop();
     let mut replies = existing(Some(500));
     replies.extend([metadata(true, false), Reply::new(404, Vec::new()),
-        Reply::new(403, b"{\"reason\":\"raw-private\"}".to_vec())]);
+        Reply::new(403, b"{\"reason\":\"raw-private\"}".to_vec()), Reply::new(401, b"{}".to_vec())]);
     let server = Server::new(replies).await;
     let mut report = into_report(runner(&server, &shared, Mode::Overwrite, true)
         .await.run().await);
@@ -242,8 +242,8 @@ async fn delete_warning_survives_recreation_failure_and_startup_warning() {
      */
     assert_eq!(report.exit_code(), 1);
     assert_eq!(report.summary().warnings, 2);
-    assert_eq!(report.summary().failed, 1);
-    assert_eq!(report.summary().not_executed, 1);
+    assert_eq!(report.summary().failed, 2);
+    assert_eq!(report.summary().not_executed, 0);
     let page = &report.pages()[0];
     assert!(matches!(page.outcome, PageOutcome::Failed {
         category: FailureCategory::Permission,
@@ -264,7 +264,7 @@ async fn delete_warning_survives_recreation_failure_and_startup_warning() {
         .contains("operation=Delete response=Http(500)"));
     assert!(rendered.diagnostics.contains("role=primary"));
     assert!(rendered.results.contains("旧ページは自動復元されません"));
-    server.inspect(|requests| assert_eq!(requests.len(), 13));
+    server.inspect(|requests| assert_eq!(requests.len(), 14));
     private(&report);
 }
 
@@ -582,7 +582,7 @@ async fn empty_batch_keeps_zero_three_two_one_priority() {
     assert_eq!(report.exit_code(), 0);
     report.add_warnings(&[Warning::CliSecret]);
     assert_eq!(report.exit_code(), 3);
-    report.fail(crate::report::Failure::Input);
+    report.fail(crate::report::Failure::Input("入力のテスト診断"));
     assert_eq!(report.exit_code(), 2);
     report.fail(crate::report::Failure::Execution {
         category: FailureCategory::Cancelled, stage: ProcessingStage::Preflight,

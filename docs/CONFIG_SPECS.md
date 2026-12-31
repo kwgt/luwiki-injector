@@ -5,8 +5,8 @@
 ## 設定ファイルの探索
 
 - `--config-path FILE` が指定された場合、そのパスを設定ファイルとして使用する。
-- 指定されない場合の既定パスは `$XDG_CONFIG_HOME/luwiki/config.toml` とする。
-- Linuxで `XDG_CONFIG_HOME` が未設定の場合は、ユーザー設定ディレクトリ配下の `luwiki/config.toml` とする。
+- 指定されない場合の既定パスは `$XDG_CONFIG_HOME/luwiki-injector/config.toml` とする。
+- Linuxで `XDG_CONFIG_HOME` が未設定の場合は、ユーザー設定ディレクトリ配下の `luwiki-injector/config.toml` とする。
 - 明示指定したファイルを読み取れない場合、またはTOML構文が不正な場合は設定エラーとする。
 - 既定パスに設定ファイルが存在しない場合は設定エラーとせず、環境変数と既定値だけで処理を継続する。
 
@@ -20,6 +20,7 @@ url = "https://localhost:8080"
 # token = "<bearer-token>"
 # user = "<basic-user>"
 # password = "<basic-password>"
+# cert_bundle = "wiki-trust.pem"
 
 [page]
 prefix = "/"
@@ -37,8 +38,9 @@ mode = "error"
 | `[server]` | `token` | 文字列 | Wiki Bearerトークン |
 | `[server]` | `user` | 文字列 | Wiki Basic認証ユーザー名 |
 | `[server]` | `password` | 文字列 | Wiki Basic認証パスワード |
+| `[server]` | `cert_bundle` | 文字列 | HTTPSの送信先Wikiに追加するPEM証明書束のパス |
 | `[page]` | `prefix` | 文字列 | 投影先ページパスのプレフィクス |
-| `[page]` | `mode` | 文字列 | `error`、`update`、`overwrite` のいずれか |
+| `[page]` | `mode` | 文字列 | `error`、`update`、`overwrite`、`version_compare`（別名 `vercomp`）のいずれか |
 | `[limits]` | `max_pages` | 正整数 | root内の投入対象ページ数の上限 |
 | `[limits]` | `max_page_bytes` | 正整数 | root内の対象Markdownの1ページ本文上限（bytes）。root外の本文・既存Wiki本文・JSON・エラー応答へ適用しない |
 | `[limits]` | `max_zip_entries` | 正整数 | ZIPエントリ数上限 |
@@ -120,6 +122,29 @@ GitHub認証トークンはこのファイルに設定しない。`GITHUB_TOKEN`
 4. TTY対話入力：Basicユーザー名が確定し、パスワードだけが不足している場合
 
 BearerとBasicが同時に指定された場合は曖昧性エラーとする。GitHubトークン `GITHUB_TOKEN` はWiki認証とは別の資格情報であり、この優先順位に含めない。
+
+### WikiのPEM証明書束
+
+1. CLI引数 `-b FILE` または `--wiki-cert-bundle FILE`
+2. 環境変数 `LUWIKI_CERT_BUNDLE`
+3. 設定ファイルの `[server].cert_bundle`
+
+最高順位の指定を一つ採用する。CLI・環境変数の相対パスは起動時の作業ディレクトリ、
+TOMLの相対パスは、読み込んだTOMLファイルを指定したパスの親ディレクトリを基準とする。
+たとえば `--config-path /path/to/config.toml` に `cert_bundle = "certs/wiki.pem"` が
+ある場合は、`/path/to/certs/wiki.pem` を読み込む。
+採用値が空または不正な場合は設定エラーとし、下位の候補は開かない。
+
+採用できるファイルは一つ以上の `CERTIFICATE` ブロックを持つPEM束とする。
+自己署名サーバー証明書と独自CA証明書を同じ束に格納できる。PEMブロックの外にある
+通常テキストは読み飛ばす。証明書名や説明行も許容し、ブロック外の文字コードは
+検証しない。束の読取不能、証明書が0件、壊れた `CERTIFICATE` ブロック、信頼ルートとして
+解析できない証明書、証明書以外のPEMブロックの混在は設定エラーとする。壊れたブロックには、
+`CERTIFICATE` の境界行の欠落や不一致も含む。
+
+束を指定できるのはHTTPS宛ての場合に限る。採用された束はページソースの取得前に
+読み取り、PEMの形式と証明書の解析可否を確認する。設定エラーは終了コード2で、採用元の設定名と
+失敗区分を表示する。ファイルの内容や下位エラー原文は表示しない。
 
 ### ページ設定
 

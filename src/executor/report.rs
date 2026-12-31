@@ -14,15 +14,15 @@ use crate::report::details::{DetailKind, DetailOperation, DiagnosticKind,
     RejectedExecution, RequestState, ResultDetails, SafeDiagnostics, SafetyStop,
     UnassignedExecution};
 use crate::report::types::{Action, FailureCategory, ObservedState, Operation,
-    OperationWarning, PageIdentity, PageOutcome, PageResult, ProcessingStage,
-    RecoveryAdvice, RecoveryInfo, ResponseCondition};
+    OperationWarning, PageIdentity, PageOutcome, PagePath, PageResult,
+    ProcessingStage, RecoveryAdvice, RecoveryInfo, ResponseCondition};
 use crate::wiki_client::{LookupResult, WikiFailure};
-use crate::wiki_client::adapter::OperationEvidence;
+use crate::wiki_client::adapter::{ExecutionFailure, OperationEvidence};
 use crate::wiki_client::types::{FailureKind, FrontMatterKind, SendState,
     WikiOperation};
 
-use super::types::{Completion, ExecutionBatch, ExecutorFailure, KnownPageFacts,
-    LocalKind, PageDetails, PageExecution, StopReason};
+use super::types::{Completion, ExecutionBatch, ExecutionPage, ExecutorFailure,
+    KnownPageFacts, LocalKind, PageDetails, PageExecution, StopReason};
 
 ///
 /// 元の詳細Wiki操作を閉じたReport型へ写す。
@@ -39,6 +39,7 @@ fn operation(operation: WikiOperation) -> DetailOperation {
      */
     match operation {
         WikiOperation::Initialize => DetailOperation::Initialize,
+        WikiOperation::CheckAuth => DetailOperation::CheckAuth,
         WikiOperation::Lookup => DetailOperation::Lookup,
         WikiOperation::ReadSource => DetailOperation::ReadSource,
         WikiOperation::ReadMeta => DetailOperation::ReadMeta,
@@ -150,7 +151,8 @@ fn wiki_detail(facts: &WikiFailure, stage: Option<ProcessingStage>)
             SendState::NotStarted => RequestState::NotStarted,
             SendState::Started => RequestState::Started,
         }), status: facts.status(), known_id: facts.known_id().cloned(),
-        diagnostics, cause: None }
+        diagnostics, connection_reason: facts.connection_reason(),
+        cause: None }
 }
 
 ///
@@ -201,6 +203,7 @@ fn failure_detail(failure: &ExecutorFailure,
             origin: FailureOrigin::Local, operation: None,
             kind: local_kind(value.kind()), stage: Some(value.stage()),
             sent: None, status: None, known_id: None, diagnostics: None,
+            connection_reason: None,
             cause: value.received_open_cause().map(|cause|
                 Box::new(wiki_detail(cause, Some(value.stage())))),
         },
@@ -218,7 +221,7 @@ fn failure_detail(failure: &ExecutorFailure,
 ///
 fn coarse(operation: WikiOperation) -> Option<Operation> {
     match operation {
-        WikiOperation::Initialize => None,
+        WikiOperation::Initialize | WikiOperation::CheckAuth => None,
         WikiOperation::Lookup | WikiOperation::ReadSource
             | WikiOperation::ReadMeta => Some(Operation::Lookup),
         WikiOperation::CreateDraft => Some(Operation::Post),
@@ -253,6 +256,8 @@ fn completion(completion: Completion, warned: bool) -> PageOutcome {
             Completion::Updated => PageOutcome::Updated,
             Completion::Recreated => PageOutcome::Recreated,
             Completion::SkippedIdentical => PageOutcome::SkippedIdentical,
+            Completion::SkippedVersion(reason) =>
+                PageOutcome::SkippedVersion(reason),
         };
     }
     /*
@@ -262,10 +267,12 @@ fn completion(completion: Completion, warned: bool) -> PageOutcome {
         Completion::Created => Action::Create,
         Completion::Updated => Action::Update,
         Completion::Recreated => Action::Recreate,
-        Completion::SkippedIdentical => return PageOutcome::Failed {
-            category: FailureCategory::Internal,
-            stage: ProcessingStage::Preflight,
-        },
+        Completion::SkippedIdentical | Completion::SkippedVersion(_) => {
+            return PageOutcome::Failed {
+                category: FailureCategory::Internal,
+                stage: ProcessingStage::Preflight,
+            };
+        }
     };
     PageOutcome::AppliedWithWarning { action }
 }
@@ -288,17 +295,67 @@ fn completion(completion: Completion, warned: bool) -> PageOutcome {
 /// 本文/lease/元HTTP型から独立した所有済みpayload
 ///
 fn payload(known: KnownPageFacts, execution: PageExecution,
-    cleanup: Option<crate::wiki_client::adapter::ExecutionFailure>,
+    cleanup: Option<ExecutionFailure>,
     attempted: bool, source: PageDetails, stage: ProcessingStage)
     -> UnassignedExecution
 {
     let (old_id, old_revision, draft_id, deleted, locked) = known.into_parts();
-    let observed = match &execution {
-        PageExecution::Completed(Completion::SkippedIdentical) =>
-            ObservedState::Present,
+    let observed = observed_state(&execution, &source);
+    let (outcome, details) = page_details(&execution, cleanup.as_ref(),
+        attempted, &source);
+    let facts = RecoveryFacts { old_id, old_revision, draft_id,
+        old_delete_confirmed: deleted, old_lock_observed: locked,
+        lock_observed: source.lock_observed,
+        path_observed: match source.path_observed {
+            None => PathObservation::Unknown,
+            Some(LookupResult::NotFound) => PathObservation::Absent,
+            Some(LookupResult::Deleted) => PathObservation::Deleted,
+            Some(LookupResult::Found(id)) => PathObservation::Found(id),
+        } };
+    UnassignedExecution { outcome, stage, facts, observed, details }
+}
+
+///
+/// ページの確定結果と元の観測から適用状態を取得する。
+///
+/// # 引数
+/// * `execution` - ページの確定結果
+/// * `source` - 実行側の観測情報
+///
+/// # 戻り値
+/// 事実に基づくページ状態
+///
+fn observed_state(execution: &PageExecution, source: &PageDetails)
+    -> ObservedState
+{
+    match execution {
+        PageExecution::Completed(
+            Completion::SkippedIdentical | Completion::SkippedVersion(_)
+        ) => ObservedState::Present,
         PageExecution::Completed(_) => ObservedState::Applied,
         _ => source.observed,
-    };
+    }
+}
+
+///
+/// 実行時と最終報告で使うページ結果と安全な診断に変換する。
+///
+/// # 概要
+/// 元の失敗、操作警告、再照合とロック解除の事実を独立して保持する。
+///
+/// # 引数
+/// * `execution` - ページの確定結果
+/// * `cleanup` - 独立した解除失敗
+/// * `attempted` - 解除を呼び出したか
+/// * `source` - 観測、警告、補助失敗、停止
+///
+/// # 戻り値
+/// ページ結果と警告・診断の所有値
+///
+fn page_details(execution: &PageExecution, cleanup: Option<&ExecutionFailure>,
+    attempted: bool, source: &PageDetails) -> (PageOutcome, ResultDetails)
+{
+    let observed = observed_state(execution, source);
     let mut details = ResultDetails { cleanup_attempted: attempted,
         stop: source.stop.map(|reason| match reason {
             StopReason::RecreationUncertain => SafetyStop::RecreationUncertain,
@@ -329,17 +386,17 @@ fn payload(known: KnownPageFacts, execution: PageExecution,
         /*
          * 排他的な完了結果と未実行を写す
          */
-        PageExecution::Completed(value) => completion(value, false),
-        PageExecution::AppliedWithWarning(value) => completion(value, true),
+        PageExecution::Completed(value) => completion(*value, false),
+        PageExecution::AppliedWithWarning(value) => completion(*value, true),
         PageExecution::NotExecuted => PageOutcome::NotExecuted,
         PageExecution::Failed(failure) => {
             /*
              * 主失敗を保持し、削除確認時の元DELETE警告も残す
              */
-            let detail = failure_detail(&failure, &mut details.warnings);
+            let detail = failure_detail(failure, &mut details.warnings);
             // 削除を確認した停止でも異常を警告として表示し非0を保つ。
             if observed == ObservedState::Deleted {
-                if let ExecutorFailure::Wiki(value) = &failure {
+                if let ExecutorFailure::Wiki(value) = failure {
                     if value.facts().operation() == WikiOperation::DeletePage {
                         let facts = value.facts();
                         details.warnings.push(OperationWarning {
@@ -366,19 +423,70 @@ fn payload(known: KnownPageFacts, execution: PageExecution,
             &mut details.warnings));
     }
     if let Some(cleanup) = cleanup {
-        details.cleanup = Some(failure_detail(&ExecutorFailure::Wiki(cleanup),
-            &mut details.warnings));
+        details.warnings.extend(cleanup.warnings().iter().map(|value|
+            warning(value, None)));
+        details.cleanup = Some(wiki_detail(cleanup.facts(),
+            Some(cleanup.stage())));
     }
-    let facts = RecoveryFacts { old_id, old_revision, draft_id,
-        old_delete_confirmed: deleted, old_lock_observed: locked,
-        lock_observed: source.lock_observed,
-        path_observed: match source.path_observed {
-            None => PathObservation::Unknown,
-            Some(LookupResult::NotFound) => PathObservation::Absent,
-            Some(LookupResult::Deleted) => PathObservation::Deleted,
-            Some(LookupResult::Found(id)) => PathObservation::Found(id),
-        } };
-    UnassignedExecution { outcome, stage, facts, observed, details }
+    (outcome, details)
+}
+
+///
+/// 確定したページの警告と診断を実行中の表示用に整形する。
+///
+/// # 引数
+/// * `page` - 実行側に記録されたページ
+/// * `verbose` - 詳細モードか
+/// * `bearer` - Bearer認証を使用したか
+///
+/// # 戻り値
+/// 復旧情報を除いた診断行。警告・失敗がなければ空。
+///
+pub(crate) fn live_diagnostics(page: &ExecutionPage, verbose: bool,
+    bearer: bool) -> String
+{
+    let source = &page.details;
+    let normal_skip = !verbose && matches!(page.execution(),
+        PageExecution::Completed(Completion::SkippedVersion(_)));
+    if !normal_skip && matches!(page.execution(), PageExecution::Completed(_))
+        && source.warnings.is_empty() && source.auxiliary.is_empty()
+        && source.retained.is_empty()
+    {
+        return String::new();
+    }
+    let (outcome, details) = page_details(page.execution(),
+        page.cleanup_failure.as_ref(), page.cleanup_attempted, source);
+    crate::report::render_page_diagnostics(page.identity(), &outcome,
+        &details, verbose, bearer)
+}
+
+///
+/// 再照合や解除へ進む前に、異常の観測と次の処理を表示する。
+///
+/// # 引数
+/// * `path` - 検証済みWikiパス
+/// * `failure` - この時点で観測した操作失敗
+/// * `next` - 失敗を受けて着手する処理
+/// * `verbose` - 詳細モードか
+///
+/// # 戻り値
+/// 最終的な適用結果を含めない診断行。
+///
+pub(crate) fn live_operation_issue(path: &PagePath, failure: &ExecutorFailure,
+    next: ProcessingStage, verbose: bool) -> String
+{
+    let status = match failure {
+        ExecutorFailure::Wiki(value) => value.facts().status(),
+        ExecutorFailure::Local(_) => None,
+    };
+    if verbose {
+        return format!("operation_issue: page={} stage={:?} status={status:?} \
+            next={next:?}\n", path.as_str(), failure.stage());
+    }
+    let next = if next == ProcessingStage::ReleaseLock { "ロックを解除します" }
+        else { "Wikiの状態を再確認します" };
+    let status = status.map_or_else(String::new, |code| format!("（HTTP {code}）"));
+    format!("{} : 操作の応答に異常がありました{status}。{next}。\n", path.as_str())
 }
 
 ///

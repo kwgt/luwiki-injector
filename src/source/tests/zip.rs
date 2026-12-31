@@ -111,7 +111,7 @@ fn preserves_raw_entries_and_body_bytes() {
 }
 
 ///
-/// ASCIIはbit 11任意、非ASCIIはbit 11必須を確認する。
+/// ASCIIと非ASCIIのUTF-8名をフラグの有無にかかわらず受理する。
 ///
 /// # 注記
 /// 同じ製品アダプターへ4組合せを渡す。
@@ -120,15 +120,16 @@ fn preserves_raw_entries_and_body_bytes() {
 /// なし。ASCII・非ASCII名とUTF-8 flagの許容条件が異なればassertで失敗する。
 ///
 #[test]
-fn enforces_utf8_flag_matrix() {
-    for (name, flag, accepted) in [
-        ("a.md", false, true), ("a.md", true, true),
-        ("é.md", false, false), ("é.md", true, true),
+fn accepts_utf8_names_with_or_without_flags() {
+    for (name, flag) in [
+        ("a.md", false), ("a.md", true),
+        ("é.md", false), ("é.md", true),
     ] {
         let mut bytes = make_zip(&[(name, b"body")], CompressionMethod::Stored)
             .expect("ZIP生成");
         set_utf8_flags(&mut bytes, 0, flag, flag).expect("flag変更");
-        assert_eq!(acquire(&bytes, limits()).is_ok(), accepted);
+        let snapshot = acquire(&bytes, limits()).expect("ZIP取得");
+        assert_eq!(body(&snapshot, name), b"body");
     }
 }
 
@@ -146,7 +147,16 @@ fn rejects_invalid_names_and_unsafe_non_markdown_entries() {
     let mut invalid = make_zip(&[("é.md", b"x")], CompressionMethod::Stored)
         .expect("ZIP生成");
     replace_name(&mut invalid, 0, b"\xff!.md").expect("raw名変更");
-    assert!(acquire(&invalid, limits()).is_err());
+    let whitespace = make_zip(&[("日本語 a.md", b"x")], CompressionMethod::Stored)
+        .expect("ZIP生成");
+    for flag in [false, true] {
+        set_utf8_flags(&mut invalid, 0, flag, flag).expect("flag変更");
+        assert_eq!(acquire(&invalid, limits()).err(), Some(SourceError::InvalidUtf8));
+        let mut bytes = whitespace.clone();
+        set_utf8_flags(&mut bytes, 0, flag, flag).expect("flag変更");
+        assert_eq!(acquire(&bytes, limits()).err(),
+            Some(SourceError::EntryWhitespace));
+    }
     for name in ["../x.txt", "/x.txt", "a/../x.txt", "a//x.txt",
                  "a\\x.txt", "a b.txt", "bad\u{fffd}.txt"] {
         let bytes = make_zip(&[(name, b"x")], CompressionMethod::Stored)

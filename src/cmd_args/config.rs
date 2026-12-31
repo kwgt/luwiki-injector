@@ -121,6 +121,8 @@ impl fmt::Debug for ConfigInput {
 #[allow(dead_code)]
 pub(super) struct ServerInput {
     pub(super) url: Option<String>,
+    /// 採用候補の証明書束ファイル
+    pub(super) cert_bundle: Option<String>,
     pub(super) token: Option<Secret>,
     pub(super) user: Option<Secret>,
     pub(super) password: Option<Secret>,
@@ -218,6 +220,8 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawServer {
     url: Option<String>,
+    /// 設定ファイルを基準とする証明書束ファイル
+    cert_bundle: Option<String>,
     token: Option<String>,
     user: Option<String>,
     password: Option<String>,
@@ -269,6 +273,7 @@ impl From<RawConfig> for ConfigInput {
         Self {
             server: raw.server.map(|v| ServerInput {
                 url: v.url,
+                cert_bundle: v.cert_bundle,
                 token: v.token.map(Secret::new),
                 user: v.user.map(Secret::new),
                 password: v.password.map(Secret::new),
@@ -329,7 +334,9 @@ pub(super) fn load(explicit_path: Option<&Path>)
 /// LuWiki設定ファイルの既定パス
 ///
 fn default_path_from(config_dir: &Path) -> PathBuf {
-    config_dir.join("luwiki/config.toml")
+    config_dir
+        .join(env!("CARGO_PKG_NAME"))
+        .join("config.toml")
 }
 
 ///
@@ -450,7 +457,8 @@ fn check_keys(table: &toml::Table) -> Result<(), ConfigError> {
      */
     for (name, value) in table {
         let allowed = match name.as_str() {
-            "server" => &["url", "token", "user", "password"][..],
+            "server" => &["url", "token", "user", "password",
+                "cert_bundle"][..],
             "page" => &["prefix", "mode"][..],
             "limits" => &[
                 "max_pages", "max_page_bytes", "max_zip_entries",
@@ -499,7 +507,7 @@ mod tests {
         let path = default_path_from(Path::new("/tmp/xdg-config"));
         assert_eq!(
             path,
-            Path::new("/tmp/xdg-config/luwiki/config.toml")
+            Path::new("/tmp/xdg-config/luwiki-injector/config.toml")
         );
     }
 

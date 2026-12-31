@@ -853,6 +853,8 @@ struct State {
     events: Vec<Event>,
     /// 完全上流処理まで到達したrow数。
     completed: usize,
+    /// CLIの認証事前確認に応答済みか。
+    greeted: bool,
     /// 不正/未知要求の有限件数。
     rejected: usize,
     /// 停止gate閉鎖時に残っていた追加接続。
@@ -883,7 +885,7 @@ impl State {
         Self { plan, backend, bearer, host, current, known,
             created: BTreeMap::new(), locks: BTreeMap::new(),
             private_values: Vec::new(), events: Vec::new(), completed: 0,
-            rejected: 0, closed_arrivals: 0 }
+            greeted: false, rejected: 0, closed_arrivals: 0 }
     }
 
     ///
@@ -1089,6 +1091,14 @@ async fn serve(stream: &mut TcpStream, state: &mut State,
     let max_body = row.body.as_ref().map_or(0, Vec::len);
     let incoming = read_request(stream, &state.host, &state.bearer, max_body)
         .await?;
+    if !state.greeted && at == 0 && incoming.method == "GET"
+        && incoming.target == "/api/hello" && incoming.lock.is_none()
+        && incoming.body.is_empty()
+    {
+        ensure!(control.open(), "relay closed before hello");
+        state.greeted = true;
+        return send_bytes(stream, 200, b"hello").await;
+    }
     let id = validate_request(&incoming, row, state)?;
     let page = row.page;
     let op = row.op;

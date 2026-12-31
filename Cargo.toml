@@ -1,6 +1,6 @@
 [package]
 name = "luwiki-injector"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [features]
@@ -33,7 +33,9 @@ reqwest = { version = "=0.13.5", default-features = false, features = [
     "stream",
 ] }
 rpassword = "=7.4.0"
+rustls = { version = "=0.23.45", default-features = false }
 serde = { version = "=1.0.229", features = ["derive"] }
+serde_yaml_ng = "=0.10.0"
 tempfile = "=3.27.0"
 tokio = { version = "=1.53.1", features = [
     "macros",
@@ -43,5 +45,9 @@ tokio = { version = "=1.53.1", features = [
     "time",
 ] }
 toml = "=0.9.10"
+unicode-width = "=0.2.2"
 url = "=2.5.8"
 zip = "=8.6.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.5", features = ["termios"] }

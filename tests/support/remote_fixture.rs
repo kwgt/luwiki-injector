@@ -1059,7 +1059,7 @@ impl Case {
         if let Some(proof) = &rejected {
             proof.configure(&mut command, &self.expected_path(pages[0].name)?)?;
         }
-        command.arg("--config-path").arg(config)
+        command.args(["--verbose", "--config-path"]).arg(config)
             .args(["--prefix", &self.prefix, "--mode", mode.as_str()])
             .stdin(Stdio::null()).env("XDG_CONFIG_HOME", self.area.path())
             .env("RUST_LOG", "trace");
@@ -1099,7 +1099,11 @@ impl Case {
          */
         let lines: Vec<_> = captured.stdout.lines()
             .filter(|line| line.starts_with("page=")).collect();
-        ensure!(lines.len() == pages.len(), "remote Report count");
+        let auth_failed = rejected.is_some()
+            && (captured.stderr.contains("Wikiへの認証に失敗しました")
+                || captured.stderr.contains("Bearerトークンに read スコープがありません"));
+        ensure!(lines.len() == if auth_failed { 0 } else { pages.len() },
+            "remote Report count");
         let source = if matches!(grant.source.kind, SourceKind::GitHub)
             { "GitHub" } else { "HttpsGit" };
         for (line, page) in lines.iter().zip(pages) {
@@ -1391,7 +1395,7 @@ pub fn run_sink(grant: &RemoteGrant, target: &str) -> Result<Captured> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_luwiki-injector"));
     command.env_clear().env("PATH", "/usr/bin:/bin").env("LANG", "C.UTF-8");
     isolate_child(&mut command);
-    command.arg("--config-path").arg(config)
+    command.args(["--verbose", "--config-path"]).arg(config)
         .args(["--prefix", "/fixture", "--mode", "error"])
         .env("LUWIKI_URL", target).env("LUWIKI_TOKEN", "synthetic-only")
         .env("XDG_CONFIG_HOME", area.path()).env("RUST_LOG", "trace")
@@ -1410,7 +1414,7 @@ pub fn run_sink(grant: &RemoteGrant, target: &str) -> Result<Captured> {
 }
 
 ///
-/// 同pathの拒否probe後に実Wiki初回Lookup拒否を確認する。
+/// 対象pathの拒否probe後に実Wikiの事前確認またはページ照会の拒否を確認する。
 ///
 /// # 概要
 /// 正常observer/probe/製品を分離し、前後の全path不存在を照合する。
@@ -1419,7 +1423,7 @@ pub fn run_sink(grant: &RemoteGrant, target: &str) -> Result<Captured> {
 /// * `status` - 401または403
 ///
 /// # 戻り値
-/// 正常取得後のLookup段階停止と状態不変
+/// 正常取得後の認証・認可拒否と状態不変
 ///
 pub async fn run_wiki_rejection(status: u16) -> Result<()> {
     ensure!(matches!(status, 401 | 403), "negative status");
@@ -1436,19 +1440,31 @@ pub async fn run_wiki_rejection(status: u16) -> Result<()> {
         else { std::env::var("LUWIKI_MS51_LOOKUP403_TOKEN")
             .map_err(|_| anyhow!("Lookup403 credential missing"))? };
     ensure!(!token.is_empty(), "negative credential empty");
+    if status == 403 {
+        for page in &pages[1..] {
+            environment.probe_rejection(&case.expected_path(page.name)?,
+                token.clone(), status).await?;
+        }
+    }
     let proof = environment.probe_rejection(
         &case.expected_path(pages[0].name)?, token, status).await?;
     let result = case.run_remote(&environment, Auth::Bearer, Mode::Error,
         &fixture.grant(true, false)?, &pages, Some(proof))?;
     result.expect_ms51(1)?;
-    result.expect_counts([0, 0, 0, 0, 1, pages.len() as u64 - 1])?;
-    let category = if status == 401 { "Authentication" } else { "Permission" };
-    ensure!(result.stderr.contains(&format!(
-        "category={category} stage=Lookup")), "Wiki rejection classification");
-    result.failure(category, "Lookup", "Lookup", status)?;
-    for (index, page) in pages.iter().enumerate() {
-        result.page(&case.expected_path(page.name)?,
-            if index == 0 { "Failed" } else { "NotExecuted" })?;
+    let no_page_started = !result.stdout.lines().any(|line|
+        line.starts_with("page="));
+    if no_page_started {
+        let message = if status == 401 { "Wikiへの認証に失敗しました" }
+            else { "Bearerトークンに read スコープがありません" };
+        ensure!(result.stderr.contains(message), "Wiki preflight classification");
+        result.expect_counts([0, 0, 0, 0, 0, pages.len() as u64])?;
+    } else {
+        ensure!(status == 403, "Wiki preflight was not performed");
+        result.expect_counts([0, 0, 0, 0, pages.len() as u64, 0])?;
+        result.failure("Permission", "Lookup", "Lookup", 403)?;
+        for page in &pages {
+            result.page(&case.expected_path(page.name)?, "Failed")?;
+        }
     }
     case.absent_expected(&mut observer, &pages).await
 }

@@ -127,7 +127,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_luwiki-injector"));
         command.env_clear().env("PATH", "/usr/bin:/bin")
             .env("XDG_CONFIG_HOME", self.area.path()).env("RUST_LOG", "trace")
-            .arg("--config-path").arg(&self.config).stdin(Stdio::null());
+            .args(["--verbose", "--config-path"]).arg(&self.config).stdin(Stdio::null());
         command
     }
 
@@ -326,10 +326,14 @@ fn creation() -> Vec<Reply> {
 /// 余分な要求なし/認証一致
 ///
 fn requests(server: &Server, count: usize) -> Result<()> {
-    server.inspect(|values| {
-        ensure!(values.len() == count
-            && values.iter().all(|value| value.authenticated
-                && value.lock_auth == (value.method == "PUT")),
+    server.inspect_all(|values| {
+        let expected = count + usize::from(count != 0);
+        ensure!(values.len() == expected, "synthetic request count");
+        if count > 0 {
+            ensure!(values[0].target == "/api/hello", "synthetic hello order");
+        }
+        ensure!(values.iter().all(|value| value.authenticated
+            && value.lock_auth == (value.method == "PUT")),
             "synthetic request mismatch");
         Ok(())
     })
@@ -657,7 +661,8 @@ fn warning_case(wide: bool, outcome: usize) -> Result<()> {
             counts: [0, 0, 0, 0, 1, 0],
             cause: Some("category=Permission stage=Lookup") }
             .check(&captured)?,
-        2 => rejected(1, "入力検証に失敗しました").check(&captured)?,
+        2 => rejected(1, "入力Markdownの本文にUTF-8として不正なデータがあります。")
+            .check(&captured)?,
         _ => return Err(anyhow!("synthetic warning selection")),
     }
     requests(&server, if outcome == 0 { 4 }

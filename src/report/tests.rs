@@ -10,11 +10,13 @@
 
 use crate::cmd_args::CollectionError;
 use crate::cmd_args::resolve::{ValidationError, Warning};
+use crate::executor::types::{Completion, PageExecution};
 use crate::secret::Secret;
 
 use super::details::{RecoveryFacts, ResultDetails};
 use super::types::*;
 use super::{Failure, Report};
+use super::output::write_recorded_page;
 
 // 合成テスト専用の記録補助を本体implから分離する。
 impl Report {
@@ -175,6 +177,49 @@ fn aggregates_all_outcomes_without_rolling_back_prior_success() {
 }
 
 ///
+/// バージョンによるスキップが理由付きの正常完了になることを確認する。
+///
+/// # 概要
+/// スキップ理由を警告や失敗に変換せず、詳細経過と最終結果に保持する。
+///
+/// # 注記
+/// 重複版でのスキップ結果を記録し、集計・終了コード・各出力を確認する。
+///
+/// # 戻り値
+/// なし。集計や有限の表示理由が異なる場合はassertで失敗する。
+///
+#[test]
+fn version_skip_reports_reason_without_warning() {
+    /*
+     * スキップだけの実行を正常完了として集計する
+     */
+    let page = identity(0);
+    let mut report = Report::planned(vec![page.clone()]).expect("合成計画");
+    let reason = VersionSkipReason::WikiDuplicate;
+    report.record(0, PageOutcome::SkippedVersion(reason),
+        ProcessingStage::ReadExisting, None).expect("結果記録");
+    assert_eq!(report.summary().skipped, 1);
+    assert_eq!(report.summary().completed(), 1);
+    assert_eq!(report.summary().warnings, 0);
+    assert_eq!(report.exit_code(), 0);
+
+    /*
+     * 通常と詳細の最終レポート、詳細経過で同じ理由を表示する
+     */
+    let normal = report.render_normal();
+    assert!(normal.results.is_empty());
+    let expected = "outcome=SkippedVersion reason=wiki_version_duplicate";
+    assert!(normal.diagnostics.contains(page.source.parts().1));
+    assert!(normal.diagnostics.contains("Wikiの version が重複しています"));
+    assert!(report.render().results.contains("Wikiの version が重複しています"));
+    let mut live = Vec::new();
+    let result = PageExecution::Completed(Completion::SkippedVersion(reason));
+    write_recorded_page(&mut live, &page.path, &result)
+        .expect("詳細経過");
+    assert!(String::from_utf8(live).expect("UTF-8").contains(expected));
+}
+
+///
 /// 終了コードの0/1/2/3と優先順位を確認する。
 ///
 /// # 概要
@@ -192,7 +237,7 @@ fn exit_codes_follow_failure_priority() {
     assert_eq!(report.exit_code(), 0);
     report.add_warnings(&[Warning::CliSecret]);
     assert_eq!(report.exit_code(), 3);
-    report.fail(Failure::Input);
+    report.fail(Failure::Input("入力のテスト診断"));
     assert_eq!(report.exit_code(), 2);
     report.fail(Failure::Execution {
         category: FailureCategory::Deadline,
@@ -235,7 +280,7 @@ fn applied_warning_and_incomplete_plan_are_distinct() {
      */
     let mut unfinished = Report::planned(vec![identity(0)]).expect("計画");
     assert_eq!(unfinished.exit_code(), 1);
-    unfinished.fail(Failure::Input);
+    unfinished.fail(Failure::Input("入力のテスト診断"));
     assert_eq!(unfinished.exit_code(), 1);
 }
 
@@ -556,7 +601,8 @@ fn contradictory_details_are_retained_without_counting_success() {
             operation: Some(DetailOperation::ReleaseLock),
             kind: DetailKind::Http, stage: Some(ProcessingStage::ReleaseLock),
             sent: Some(RequestState::Started), status: Some(500),
-            known_id: None, diagnostics: None, cause: None };
+            known_id: None, diagnostics: None, connection_reason: None,
+            cause: None };
         /*
          * 元の矛盾情報を一つだけ変えて成功・失敗・未実行へ載せる
          */

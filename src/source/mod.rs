@@ -33,7 +33,7 @@ use crate::cmd_args::resolve::RunLimits;
 use crate::cmd_args::resolve::source::SourceSpec;
 use crate::measurement::Area as TempDir;
 use crate::report::Failure;
-use crate::report::types::{FailureCategory, ProcessingStage, SourceReference};
+use crate::report::types::{FailureCategory, SourceReference};
 use crate::secret::Secret;
 
 /// ページ候補を収める、ソース最上位の固定directory名。
@@ -71,6 +71,8 @@ pub(super) fn is_page_name(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SourceError {
     Io, InvalidPath, InvalidUtf8, Symlink, Submodule, InvalidGit,
+    /// エントリ名に空白文字が含まれる。
+    EntryWhitespace,
     RefNotFound, GitFetch, GitCheckout, ZipStructure, ZipUnsupported,
     GitHubApi, GitHubAuth, GitHubDenied, GitHubMissing, GitHubIdentity,
     Duplicate, Changed,
@@ -79,42 +81,80 @@ pub(crate) enum SourceError {
 
 impl SourceError {
     ///
-    /// 入力不正と取得処理失敗を既存のReport契約へ写す。
-    ///
+    /// 入力ソースの失敗を終了区分と固定診断文に変換する。
     /// # 概要
-    /// 入力検証失敗は2、停止・取得処理失敗は1の終了状態へ対応する。
-    /// TransportはI/O・Git取得・APIプロトコル失敗をまとめる分類であり、
-    /// 生のmessageやHTTP応答コードから障害原因を推測しない。
-    ///
+    /// 入力不正は終了2、取得・検証処理の失敗や停止は終了1とする。
     /// # 戻り値
-    /// 秘密値・本文・上限の生名を保持しない全体失敗
+    /// 本文、秘密、下位エラーを含まない全体失敗。
     ///
     pub(crate) fn into_failure(self) -> Failure {
+        use FailureCategory as Category;
+
+        let processing = |category, message|
+            Failure::SourceExecution { category, message };
         /*
-         * 入力の不正はWiki変更前の入力エラーへ写す
+         * 取得側で判明した原因を、終了区分とともに表示へ渡す
          */
-        let category = match self {
-            Self::InvalidPath | Self::InvalidUtf8 | Self::Symlink
-                | Self::Submodule | Self::InvalidGit | Self::RefNotFound
-                | Self::ZipStructure | Self::ZipUnsupported | Self::Duplicate
-                | Self::Limit(_) | Self::GitHubMissing | Self::GitHubIdentity
-                => return Failure::Input,
-            /*
-             * 処理中の失敗と停止は実行失敗として分類する
-             */
-            Self::Io | Self::GitFetch | Self::GitHubApi =>
-                FailureCategory::Transport,
-            Self::GitCheckout => FailureCategory::Rejected,
-            Self::GitHubAuth => FailureCategory::Authentication,
-            // 403/429だけから権限不足かrate limitかを断定しない。
-            Self::GitHubDenied => FailureCategory::Rejected,
-            Self::Changed => FailureCategory::Conflict,
-            Self::Cancelled => FailureCategory::NotApplied,
-            Self::Deadline => FailureCategory::Deadline,
-            Self::Worker => FailureCategory::NotApplied,
-            Self::NotAvailable => FailureCategory::ExecutionUnavailable,
-        };
-        Failure::Execution { category, stage: ProcessingStage::Preflight }
+        match self {
+            Self::InvalidPath =>
+                Failure::Input("入力ソース内のファイルまたはパスの形式が不正です。"),
+            Self::InvalidUtf8 =>
+                Failure::Input("入力ソースにUTF-8として不正なエントリ名があります。"),
+            Self::EntryWhitespace =>
+                Failure::Input("入力ソースのエントリ名に空白文字があります。"),
+            Self::Symlink =>
+                Failure::Input("入力ソースにシンボリックリンクが含まれています。"),
+            Self::Submodule =>
+                Failure::Input("入力ソースにGitサブモジュールが含まれています。"),
+            Self::InvalidGit =>
+                Failure::Input("入力ソースのGitリポジトリまたは取得結果が不正です。"),
+            Self::RefNotFound =>
+                Failure::Input("指定されたGit参照または既定ブランチが見つかりません。"),
+            Self::ZipStructure => Failure::Input("ZIPの構造が不正です。"),
+            Self::ZipUnsupported =>
+                Failure::Input("ZIPに対応していない形式やエントリが含まれています。"),
+            Self::Duplicate =>
+                Failure::Input("入力ソースのエントリ名が重複しています。"),
+            Self::Limit(name) => Failure::Input(match name {
+                "max_zip_compressed_bytes" =>
+                    "ZIPファイルが圧縮後サイズの上限を超えています（max_zip_compressed_bytes）。",
+                "max_zip_uncompressed_bytes" =>
+                    "ZIPの展開後サイズが上限を超えています（max_zip_uncompressed_bytes）。",
+                "max_zip_entries" =>
+                    "ZIP内のエントリ数が上限を超えています（max_zip_entries）。",
+                "max_git_bytes" =>
+                    "Git入力が取得サイズの上限を超えています（max_git_bytes）。",
+                "max_page_bytes" =>
+                    "入力Markdownの本文サイズが上限を超えています（max_page_bytes）。",
+                _ => "入力ソースが設定された上限を超えています。",
+            }),
+            Self::GitHubMissing =>
+                Failure::Input("指定されたGitHubリポジトリを見つけられませんでした。"),
+            Self::GitHubIdentity =>
+                Failure::Input("取得したGitHubリポジトリが指定先と一致しません。"),
+            Self::Io => processing(Category::Transport,
+                "入力ソースの読み書きに失敗しました。"),
+            Self::GitFetch => processing(Category::Transport,
+                "リモートGitリポジトリの取得に失敗しました。"),
+            Self::GitHubApi => processing(Category::Transport,
+                "GitHub APIから取得に必要な情報を確認できませんでした。"),
+            Self::GitCheckout => processing(Category::Rejected,
+                "指定されたGitツリーの展開に失敗しました。"),
+            Self::GitHubAuth => processing(Category::Authentication,
+                "GitHubへの認証に失敗しました。GITHUB_TOKENを確認してください。"),
+            Self::GitHubDenied => processing(Category::Rejected,
+                "GitHubが入力ソースの取得要求を拒否しました。"),
+            Self::Changed => processing(Category::Conflict,
+                "入力ソースの内容が検査中に変わったか、宣言されたサイズと一致しません。"),
+            Self::Cancelled => processing(Category::NotApplied,
+                "入力ソースの取得または検証が取り消されました。"),
+            Self::Deadline => processing(Category::Deadline,
+                "入力ソースの取得または検証中に処理期限に達しました。"),
+            Self::Worker => processing(Category::NotApplied,
+                "入力ソースの取得または検証処理を完了できませんでした。"),
+            Self::NotAvailable => processing(Category::ExecutionUnavailable,
+                "実行処理はまだ利用できません"),
+        }
     }
 }
 

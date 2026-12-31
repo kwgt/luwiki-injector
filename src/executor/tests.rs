@@ -187,8 +187,12 @@ impl PageProcessor for Processor {
     /// # 戻り値
     /// 順序driver検証だけの結果
     ///
-    async fn process(&mut self, index: usize, executor: &Executor) -> PageStep {
+    async fn process(
+        &mut self, index: usize, executor: &Executor,
+        stage: &mut StageObserver<'_>,
+    ) -> PageStep {
         self.calls.push(index);
+        stage(OperationUpdate::Stage(ProcessingStage::ReadExisting));
         if self.cancel == Some(index) { executor.stop.cancel(); }
         if self.fail == Some(index) {
             PageStep::failed(ExecutorFailure::local(LocalKind::CompareIo,
@@ -224,11 +228,26 @@ async fn driver_keeps_order_and_stops_after_first_failure() {
         .unwrap();
     let mut processor = Processor { calls: Vec::new(), fail: Some(1),
         cancel: None };
-    let batch = executor.drive(&mut processor).await;
+    let mut events = Vec::new();
+    let batch = executor.drive(&mut processor, &mut |event| {
+        let event = match event {
+            PageEvent::Started(path) => path.as_str(),
+            PageEvent::Stage(_, ProcessingStage::ReadExisting) => "read",
+            PageEvent::Recorded(page) => match page.execution() {
+                PageExecution::Completed(_) => "completed",
+                PageExecution::Failed(_) => "failed",
+                _ => panic!("予期しないページ結果"),
+            },
+            _ => panic!("予期しないページ結果"),
+        };
+        events.push(event.to_owned());
+    }).await;
     /*
      * 先行成功・元失敗・未開始の三状態を独立に確認する
      */
     assert_eq!(processor.calls, [0, 1]);
+    assert_eq!(events, ["/fixture/a", "read", "completed", "/fixture/z", "read",
+        "failed"]);
     assert!(matches!(batch.pages()[0].execution(),
         PageExecution::Completed(Completion::Created)));
     assert!(matches!(batch.pages()[1].execution(), PageExecution::Failed(_)));
@@ -255,7 +274,7 @@ async fn empty_plan_never_calls_processor_or_sends_http() {
         shared.clone()).unwrap();
     let mut processor = Processor { calls: Vec::new(), fail: None,
         cancel: None };
-    assert!(executor.drive(&mut processor).await.pages().is_empty());
+    assert!(executor.drive(&mut processor, &mut |_| ()).await.pages().is_empty());
     assert!(processor.calls.is_empty());
     assert!(shared.checkpoint().is_ok());
 }
@@ -276,7 +295,7 @@ async fn driver_preserves_completed_page_when_shared_stop_arrives() {
         &shared).await, &config(&shared), shared.clone()).unwrap();
     let mut processor = Processor { calls: Vec::new(), fail: None,
         cancel: Some(0) };
-    let batch = executor.drive(&mut processor).await;
+    let batch = executor.drive(&mut processor, &mut |_| ()).await;
     assert_eq!(processor.calls, [0]);
     assert!(matches!(batch.pages()[0].execution(),
         PageExecution::Completed(_)));

@@ -5,7 +5,7 @@
  */
 
 //!
-//! lock前の初回分岐と新規作成・既存拒否・同一スキップ
+//! lock前の初回分岐と新規作成・既存ページの更新判定
 //!
 
 use std::fmt;
@@ -19,10 +19,11 @@ use crate::wiki_client::{LookupResult, ReceivedBody, WikiFailure};
 use crate::wiki_client::adapter::execution_failure;
 use crate::wiki_client::types::{PathKind, PathRelation, WikiOperation};
 
-use super::{Executor, reconcile};
+use super::{Executor, OperationUpdate, StageObserver, reconcile};
 use super::compare::{BodyRelation, compare_planned};
 use super::types::{Completion, ExecutorFailure, KnownPageFacts, LocalKind,
     PageStep};
+use super::version::{VersionDecision, compare_versions};
 
 ///
 /// 完了/失敗と、lock以後へ渡す未完の継続状態を区別する。
@@ -216,14 +217,17 @@ impl Attempt {
 /// # 引数
 /// * `executor` - 計画/client/同一停止の所有者
 /// * `index` - 成立計画の位置
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 確定結果/失敗、またはlock以後へ渡す既存相違
 ///
-pub(super) async fn prepare(executor: &Executor, index: usize) -> PageProgress {
+pub(super) async fn prepare_observed(
+    executor: &Executor, index: usize, observe: &mut StageObserver<'_>,
+) -> PageProgress {
     let mut guard = CancelOnDrop::new(executor.stop.clone());
     let mut attempt = Attempt::new();
-    let result = resolve(executor, index, &mut attempt).await;
+    let result = resolve(executor, index, &mut attempt, observe).await;
     /*
      * 通常失敗でも共有取消を発火させず元の判明情報を返す
      */
@@ -232,6 +236,21 @@ pub(super) async fn prepare(executor: &Executor, index: usize) -> PageProgress {
         Ok(progress) => progress,
         Err(failure) => attempt.failed(failure),
     }
+}
+
+///
+/// テストで表示を伴わず一件の初回分岐を実行する。
+///
+/// # 引数
+/// * `executor` - 共通所有者
+/// * `index` - 計画位置
+///
+/// # 戻り値
+/// 初回分岐の結果。
+///
+#[cfg(test)]
+async fn prepare(executor: &Executor, index: usize) -> PageProgress {
+    prepare_observed(executor, index, &mut |_| ()).await
 }
 
 ///
@@ -244,13 +263,15 @@ pub(super) async fn prepare(executor: &Executor, index: usize) -> PageProgress {
 /// * `executor` - 共通所有者
 /// * `index` - 計画位置
 /// * `attempt` - 判明情報と停止確認
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 初回分岐の結果または元失敗
 ///
-async fn resolve(executor: &Executor, index: usize, attempt: &mut Attempt)
-    -> Result<PageProgress, ExecutorFailure>
-{
+async fn resolve(
+    executor: &Executor, index: usize, attempt: &mut Attempt,
+    observe: &mut StageObserver<'_>,
+) -> Result<PageProgress, ExecutorFailure> {
     /*
      * 計画位置を最初のHTTP前に検査し初回lookupだけを要求する
      */
@@ -259,6 +280,7 @@ async fn resolve(executor: &Executor, index: usize, attempt: &mut Attempt)
             ProcessingStage::Preflight))?;
     let stage = ProcessingStage::Lookup;
     attempt.checkpoint(&executor.stop, stage).await?;
+    observe(OperationUpdate::Stage(stage));
     let found = executor.client.lookup(&page.identity().path).await
         .map_err(|failure| attempt.wiki(failure, stage))?;
     /*
@@ -266,13 +288,13 @@ async fn resolve(executor: &Executor, index: usize, attempt: &mut Attempt)
      */
     match found {
         LookupResult::NotFound | LookupResult::Deleted =>
-            create(executor, index, attempt, Completion::Created).await,
+            create(executor, index, attempt, Completion::Created, observe).await,
         LookupResult::Found(id) => {
             attempt.known.old_id = Some(id.clone());
             if executor.mode == Mode::Error {
                 return Err(ExecutorFailure::local(LocalKind::Conflict, stage));
             }
-            existing(executor, index, id, attempt).await
+            existing(executor, index, id, attempt, observe).await
         }
     }
 }
@@ -288,17 +310,19 @@ async fn resolve(executor: &Executor, index: usize, attempt: &mut Attempt)
 /// * `index` - 計画位置
 /// * `known` - 旧情報と削除確認を含む判明情報
 /// * `completion` - CreatedまたはRecreated
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 全判明情報を保持する確定結果または元失敗
 ///
 pub(super) async fn create_page(executor: &Executor, index: usize,
-    known: KnownPageFacts, completion: Completion) -> PageStep
+    known: KnownPageFacts, completion: Completion,
+    observe: &mut StageObserver<'_>) -> PageStep
 {
     let mut guard = CancelOnDrop::new(executor.stop.clone());
     let mut attempt = Attempt::new();
     attempt.known = known;
-    let result = create(executor, index, &mut attempt, completion).await;
+    let result = create(executor, index, &mut attempt, completion, observe).await;
     /*
      * 通常失敗の取消guardを解除し同じ判明情報から結果を返す
      */
@@ -323,12 +347,14 @@ pub(super) async fn create_page(executor: &Executor, index: usize,
 /// * `index` - 検査済み計画位置
 /// * `attempt` - POST以後も残す判明情報
 /// * `completion` - CreatedまたはRecreatedの内部指定
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
 /// 正常PUT返却だけ指定Created/Recreated、または元失敗
 ///
 async fn create(executor: &Executor, index: usize, attempt: &mut Attempt,
-    completion: Completion) -> Result<PageProgress, ExecutorFailure>
+    completion: Completion, observe: &mut StageObserver<'_>)
+    -> Result<PageProgress, ExecutorFailure>
 {
     /*
      * 内部の作成/再作成前提をHTTP前に確認する
@@ -345,6 +371,7 @@ async fn create(executor: &Executor, index: usize, attempt: &mut Attempt,
     let path = &executor.plan.pages()[index].identity().path;
     let stage = ProcessingStage::CreateDraft;
     attempt.checkpoint(&executor.stop, stage).await?;
+    observe(OperationUpdate::Stage(stage));
     let draft = executor.client.create_draft(path).await
         .map_err(|failure| attempt.wiki(failure, stage))?;
     let (id, mut lease) = draft.into_parts();
@@ -359,13 +386,14 @@ async fn create(executor: &Executor, index: usize, attempt: &mut Attempt,
     attempt.checkpoint(&executor.stop, stage).await?;
     let body = executor.plan.upload_body(index).map_err(|_|
         ExecutorFailure::local(LocalKind::PlanPosition, stage))?;
+    observe(OperationUpdate::Stage(stage));
     if let Err(failure) = executor.client.put_source(&id, &mut lease, body)
         .await
     {
         let failure = attempt.wiki(failure, stage);
         return Ok(PageProgress::Finished(reconcile::after_put(executor,
             index, &id, failure, completion,
-            std::mem::take(&mut attempt.known)).await));
+            std::mem::take(&mut attempt.known), observe).await));
     }
     #[cfg(test)]
     tests::after_completion(&executor.stop, &mut attempt.action);
@@ -374,7 +402,7 @@ async fn create(executor: &Executor, index: usize, attempt: &mut Attempt,
 }
 
 ///
-/// 既存本文をreadonly比較し同一だけスキップする。
+/// 衝突モードに従い、既存ページの更新可否を判定する。
 ///
 /// # 概要
 /// 相違はID/revision/事前本文を所有したままlock後処理へ渡す。
@@ -385,16 +413,19 @@ async fn create(executor: &Executor, index: usize, attempt: &mut Attempt,
 /// * `index` - 計画位置
 /// * `id` - 初回lookupで確定したID
 /// * `attempt` - 旧情報と停止確認
+/// * `observe` - 到達した処理段階の通知先
 ///
 /// # 戻り値
-/// 同一スキップ/相違継続、または元失敗
+/// 理由付きスキップ、書き込みに進む状態、または元失敗
 ///
 async fn existing(executor: &Executor, index: usize, id: PageId,
-    attempt: &mut Attempt) -> Result<PageProgress, ExecutorFailure>
+    attempt: &mut Attempt, observe: &mut StageObserver<'_>)
+    -> Result<PageProgress, ExecutorFailure>
 {
     let path = &executor.plan.pages()[index].identity().path;
     let stage = ProcessingStage::ReadExisting;
     attempt.checkpoint(&executor.stop, stage).await?;
+    observe(OperationUpdate::Stage(stage));
     let meta = executor.client.read_meta(&id, path).await
         .map_err(|failure| attempt.wiki(failure, stage))?;
     attempt.known.old_revision = Some(meta.revision());
@@ -410,18 +441,30 @@ async fn existing(executor: &Executor, index: usize, id: PageId,
     let body = executor.client.read_source(&id).await
         .map_err(|failure| attempt.wiki(failure, stage))?;
     attempt.checkpoint(&executor.stop, stage).await?;
-    let (relation, body) = compare_planned(Arc::clone(&executor.plan), index,
-        body, executor.stop.clone()).await?;
+    let (skip, body) = if executor.mode == Mode::VersionCompare {
+        let (decision, body) = compare_versions(Arc::clone(&executor.plan),
+            index, body, executor.stop.clone()).await?;
+        let skip = match decision {
+            VersionDecision::Update => None,
+            VersionDecision::Skip(reason) => {
+                Some(Completion::SkippedVersion(reason))
+            }
+        };
+        (skip, body)
+    } else {
+        let (relation, body) = compare_planned(Arc::clone(&executor.plan),
+            index, body, executor.stop.clone()).await?;
+        let skip = (relation == BodyRelation::Identical)
+            .then_some(Completion::SkippedIdentical);
+        (skip, body)
+    };
     /*
-     * 同一だけを完了とし相違は所有された未完の継続状態にする
+     * スキップ時は完了し、更新候補の事前本文は再照合まで保持する
      */
     attempt.checkpoint(&executor.stop, stage).await?;
-    match relation {
-        BodyRelation::Identical => {
-            drop(body);
-            Ok(attempt.completed(Completion::SkippedIdentical))
-        }
-        BodyRelation::Different => Ok(PageProgress::ExistingDifferent(
+    match skip {
+        Some(completion) => Ok(attempt.completed(completion)),
+        None => Ok(PageProgress::ExistingDifferent(
             ExistingSnapshot { plan: Arc::clone(&executor.plan), index, id,
                 revision: meta.revision(), body })),
     }

@@ -100,6 +100,11 @@ fn root_requirement_rejects_before_wiki_http() {
         let (output, requests) = execute(&path, &[], false);
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(requests, 0);
+        let (_, stderr) = text(&output);
+        let reason = if name == "root" {
+            "入力ソースの root がディレクトリではありません。"
+        } else { "入力ソースの最上位に root/ がありません。" };
+        assert!(stderr.contains(reason), "{stderr}");
     }
 }
 
@@ -147,6 +152,22 @@ fn root_mapping_ignores_project_metadata_in_real_cli() {
 /// 終了結果とWiki接続数
 ///
 fn execute(input: &Path, options: &[&str], warning: bool) -> (Output, usize) {
+    execute_in_mode(input, options, warning, true)
+}
+
+///
+/// 出力モードを選んで実CLIを起動し、Wikiへの要求を観測する。
+/// # 引数
+/// * input - 試験用ページソース
+/// * options - CLIオプション
+/// * warning - 起動警告を発生させるか
+/// * verbose - 詳細表示を使うか
+/// # 戻り値
+/// 終了結果とページ処理の要求数。事前確認だけの要求は失敗とする。
+///
+fn execute_in_mode(input: &Path, options: &[&str], warning: bool,
+    verbose: bool) -> (Output, usize)
+{
     let area = tempfile::tempdir().unwrap();
     let config = area.path().join("config.toml");
     fs::write(&config, "[server]\ntoken='unique-wiki-secret'\n").unwrap();
@@ -159,7 +180,8 @@ fn execute(input: &Path, options: &[&str], warning: bool) -> (Output, usize) {
      * ユーザーの認証・設定・ログ環境を子プロセスへ渡さない
      */
     let mut command = Command::new(env!("CARGO_BIN_EXE_luwiki-injector"));
-    command.args(["--config-path"]).arg(config).args(options)
+    if verbose { command.arg("--verbose"); }
+    command.arg("--config-path").arg(config).args(options)
         .arg(input).arg(&server.url).stdin(Stdio::null())
         .env("XDG_CONFIG_HOME", area.path()).env("RUST_LOG", "trace");
     if warning { command.args(["--token", "unique-cli-secret"]); }
@@ -171,7 +193,12 @@ fn execute(input: &Path, options: &[&str], warning: bool) -> (Output, usize) {
         command.env_remove(name);
     }
     let output = command.output().unwrap();
-    let requests = server.inspect(|requests| requests.len());
+    let requests = server.inspect_all(|requests| {
+        if requests.is_empty() { return 0; }
+        assert_eq!(requests[0].target, "/api/hello");
+        assert!(requests.len() > 1, "unexpected auth check without a page");
+        requests.len() - 1
+    });
     (output, requests)
 }
 
@@ -280,19 +307,80 @@ fn invalid_inputs_preserve_warnings_without_exposing_body() {
     /*
      * 名前と本文の拒否を製品CLIから確認する
      */
-    for (name, body) in [("page.md", &b"\xffunique-body"[..]),
-        (".md", &b"unique-body"[..]), ("bad name.txt", &b"plain"[..])]
-    {
+    let cases: &[(&str, &[u8], &str)] = &[
+        ("page.md", b"\xffunique-body",
+            "入力Markdownの本文にUTF-8として不正なデータがあります。"),
+        (".md", b"unique-body",
+            "拡張子 .md を除くと名前が空になるファイルがあります。"),
+        ("bad name.txt", b"plain",
+            "入力ソースのエントリ名に空白文字があります。"),
+        ("replacement.md", "\u{fffd}".as_bytes(),
+            "入力Markdownの本文にUnicode置換文字（U+FFFD）が含まれています。"),
+    ];
+    for &(name, body, reason) in cases {
         let (_area, path) = archive(&[(name, body)]);
-        let (output, requests) = execute(&path, &[], true);
-        let (stdout, stderr) = text(&output);
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(requests, 0);
-        assert!(stdout.contains("plan=not-established"));
-        assert!(stdout.contains("warnings=1"));
-        assert!(!stdout.contains("page="));
-        assert!(stderr.contains("入力検証に失敗"));
-        assert!(stderr.contains("warning:"));
+        for verbose in [false, true] {
+            let (output, requests) = execute_in_mode(&path, &[], true, verbose);
+            let (stdout, stderr) = text(&output);
+            assert_eq!(output.status.code(), Some(2));
+            assert_eq!(requests, 0);
+            if verbose {
+                assert!(stdout.contains("plan=not-established"));
+                assert!(stdout.contains("warnings=1"));
+                assert!(!stdout.contains("page="));
+            } else { assert!(stdout.is_empty()); }
+            assert!(stderr.contains(&format!("error: {reason}")), "{stderr}");
+            assert!(stderr.contains("warning:"));
+        }
+    }
+}
+
+///
+/// フラグなしの日本語名を投影し、不正UTF-8とZIP破損を区別する。
+/// # 注記
+/// 合成ZIPの両ヘッダーでフラグを消し、元の日本語名が投影されるか確認する。
+/// # 戻り値
+/// なし。日本語名の投影と入力エラーごとの診断を検査する。
+///
+#[test]
+fn accepts_unflagged_utf8_names_and_distinguishes_invalid_zip_inputs() {
+    let (_area, path) = archive(&[("日本語.md", b"# page")]);
+    let mut bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    let central = bytes.windows(4).position(|value| value == b"PK\x01\x02")
+        .expect("中央ディレクトリ");
+    for high_byte in [7, central + 9] {
+        assert_ne!(bytes[high_byte] & 8, 0);
+        bytes[high_byte] &= !8;
+    }
+    /*
+     * フラグなしでも生のUTF-8名で計画を確定し、Wiki照会へ進む
+     */
+    fs::write(&path, &bytes).unwrap();
+    let (output, requests) = execute(&path, &[], false);
+    let (stdout, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(requests, 1);
+    assert!(stdout.contains("page=/日本語 source=Zip:root/日本語.md"));
+
+    /*
+     * 不正な生名と不正なZIP構造をWiki要求前に区別する
+     */
+    let name_offset = b"root/".len();
+    bytes[30 + name_offset] = 0xff;
+    bytes[central + 46 + name_offset] = 0xff;
+    for (fixture, reason) in [
+        (&bytes[..], "入力ソースにUTF-8として不正なエントリ名があります。"),
+        (&b"broken ZIP"[..], "ZIPの構造が不正です。"),
+    ] {
+        fs::write(&path, fixture).unwrap();
+        for verbose in [false, true] {
+            let (output, requests) = execute_in_mode(&path, &[], false, verbose);
+            let (_, stderr) = text(&output);
+            assert_eq!(output.status.code(), Some(2));
+            assert_eq!(requests, 0);
+            assert!(stderr.contains(&format!("error: {reason}")), "{stderr}");
+        }
     }
 }
 
@@ -345,4 +433,10 @@ fn local_git_plan_reaches_real_lookup_and_safe_failure() {
     assert!(stdout.contains("page=/page source=LocalGit:root/page.md"));
     assert!(stdout.contains("outcome=Failed"));
     assert!(stderr.contains("category=Http(503)"));
+    let (output, requests) = execute(area.path(),
+        &["--branch", "fixture-missing-ref"], false);
+    let (_, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(requests, 0);
+    assert!(stderr.contains("指定されたGit参照または既定ブランチが見つかりません。"));
 }

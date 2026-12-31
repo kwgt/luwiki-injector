@@ -7,10 +7,11 @@ Wikiの初期ページやAIエージェント向けハーネスの準備に使�
 通常ZIP/ZIP64、ローカルGit、HTTPSリモートGit、GitHubの `owner/repo` を入力にでき、
 ソース最上位の小文字 `root/` 配下だけをページとして取り込みます。
 
-既存ページには `error`、`update`、`overwrite` のいずれかを選びます。
+既存ページには `error`、`update`、`overwrite`、`version_compare` のいずれかを選びます。
+`version_compare`（別名 `vercomp`）は front matter のトップレベルの `version` を比較して更新します。
 `overwrite` は削除後の再作成であり、失敗時に元ページを自動復元しません。
 SSH・credential helperによるGit認証、Markdown以外のアセット投入、
-自動ロールバック、原子的なoverwrite、front matterによるバージョン比較は対象外です。
+自動ロールバック、原子的なoverwriteは対象外です。
 
 ## 使い方
 
@@ -35,6 +36,7 @@ Wiki認証を準備したうえで、入力方式に応じて実行します。
 ```sh
 luwiki-injector --prefix /取込先 pages.zip https://wiki.example
 luwiki-injector --mode update --branch main ./pages-repo https://wiki.example
+luwiki-injector --mode version_compare pages.zip https://wiki.example
 luwiki-injector --tag v1 https://github.com/example/pages.git https://wiki.example
 luwiki-injector --source-type github example/pages https://wiki.example
 ```
@@ -64,7 +66,7 @@ BearerとBasicの同時指定はエラーです。上位指定でも下位の別
 認証方式を切り替える際は環境変数とTOMLに残る別方式の項目も確認してください。
 秘密情報のCLI直接指定にはプロセス一覧・シェル履歴への露出リスクがあります。
 
-設定は `--config-path FILE`、省略時は `$XDG_CONFIG_HOME/luwiki/config.toml` を使います。
+設定は `--config-path FILE`、省略時は `$XDG_CONFIG_HOME/luwiki-injector/config.toml` を使います。
 LinuxでXDG未設定時はユーザー設定ディレクトリ配下を探索し、既定ファイルがなければ
 環境変数・既定値で継続します。明示したファイルの読取不能やTOMLの構文・型・未知キーはエラーです。
 prefixとmodeはCLI → TOML → 既定値の順です。入力上限はTOMLの `[limits]` で指定します。
@@ -76,12 +78,13 @@ prefixとmodeはCLI → TOML → 既定値の順です。入力上限はTOMLの 
 | --- | --- |
 | `-c`, `--config-path FILE` | TOML設定ファイルを指定 |
 | `-p`, `--prefix PAGE-PATH` | 投影先prefix。既定 `/` |
-| `-m`, `--mode MODE` | `error`（既定）、`update`、`overwrite` |
+| `-m`, `--mode MODE` | `error`（既定）、`update`、`overwrite`、`version_compare`（別名 `vercomp`） |
 | `-s`, `--source-type TYPE` | `auto`（既定）、`zip`、`git`、`github` |
 | `-t`, `--token TOKEN` | Wiki Bearer認証 |
 | `-u`, `--user USER`、`--password PASSWORD` | Wiki Basic認証 |
 | `--branch BRANCH`、`--tag TAG`、`--commit COMMIT` | Git参照。3指定は相互排他 |
 | `--worktree` | ローカルGitの未コミット変更とignore対象外の未追跡ファイルを含める。明示refと併用不可 |
+| `--verbose` | ページごとの処理経過と最終結果を詳しく表示 |
 | `-h`, `--help` | ヘルプ表示 |
 | `-v`, `--version` | バージョン表示 |
 
@@ -102,8 +105,13 @@ prefixとmodeはCLI → TOML → 既定値の順です。入力上限はTOMLの 
 
 ### 結果と終了コード
 
-stdoutにページ別結果・集計・確定した復旧情報、stderrに警告・診断・補助ログを表示します。
-終了コードだけでなく、成功・skip・警告付き適用・失敗・未実行と警告を併せて確認します。
+通常時は対応する対話端末の標準エラー出力に進捗バーと完了件数を表示し、同じ行の右側に処理中のWikiページパスを表示します。
+カラー対応端末ではバーの完了部分に色が付き、`NO_COLOR` を設定すると単色になります。
+標準エラー出力をリダイレクトした場合や対象が0件の場合はバーを省略します。
+通常時の標準出力は空です。警告・診断・必要な復旧情報は標準エラー出力で確認します。
+
+詳細を確認するときは `luwiki-injector --verbose pages.zip https://wiki.example` のように実行します。
+進捗バーの表示を省略し、実行中の詳細経過は標準エラー出力へ、終了時のページ別結果・集計・確定復旧情報は標準出力へ出します。
 
 | コード | 意味 |
 | --- | --- |
@@ -152,7 +160,7 @@ ignored試験の実行は別途対象・認証・副作用を確認して行い�
 ## 利用を始める
 
 1. [利用手順](docs/USAGE.md) でroot付き入力を準備し、設定・認証・modeを確認します。
-2. 実行後は終了コードだけでなく、ページ別結果と警告を読みます。
+2. 実行後は終了コードと標準エラー出力の警告・診断を確認します。`--verbose` を指定した場合は標準出力の詳細レポートも確認します。
 3. 失敗・警告・適用不明がある場合は [手動復旧](docs/RECOVERY.md) に進みます。
 4. 上限、検証済み環境、未実証事項は [上限と検証範囲](docs/LIMITS_AND_VALIDATION.md) で確認します。
 

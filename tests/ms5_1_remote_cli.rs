@@ -175,7 +175,8 @@ fn ms51_github_invalid_token_stops_before_wiki() -> Result<()> {
     let result = run_sink(&invalid_public_grant()?, &sink.url)?;
     ensure!(result.code == Some(1)
         && result.stdout.starts_with("result: exit=1 plan=not-established\n")
-        && result.stderr.contains("category=Authentication stage=Preflight"),
+        && result.stderr.contains(
+            "GitHubへの認証に失敗しました。GITHUB_TOKENを確認してください。"),
         "GitHub invalid credential classification");
     ensure!(sink.inspect(|records| records.is_empty()),
         "unexpected Wiki sink request");
@@ -493,7 +494,7 @@ fn ms51_remote_startup_diagnostic_is_finite() {
      * 既知の失敗を固定分類へ写し、原文の追記や重複を拒否する
      */
     for (error, kind) in [
-        ("入力検証に失敗しました", "InputValidation"),
+        ("入力ソースの最上位に root/ がありません。", "InputValidation"),
         ("コマンドライン引数が不正です。--helpを確認してください",
             "CliArguments"),
         ("設定ファイルを読み取れません", "Collection"),
@@ -503,9 +504,9 @@ fn ms51_remote_startup_diagnostic_is_finite() {
         ("category=Authentication stage=Preflight", "Execution"),
         ("category=Permission stage=Lookup", "Execution"),
         ("category=synthetic-secret stage=Preflight", "unknown"),
-        ("入力検証に失敗しました synthetic-secret", "unknown"),
+        ("入力ソースの最上位に root/ がありません。 synthetic-secret", "unknown"),
         ("synthetic-secretが空です", "unknown"),
-        ("入力検証に失敗しました\nerror: synthetic-secret", "unknown"),
+        ("入力ソースの最上位に root/ がありません。\nerror: synthetic-secret", "unknown"),
     ] {
         let captured = real_cli_report::Captured { code: Some(2),
             stdout: "result: exit=2 plan=not-established\n".into(),

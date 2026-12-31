@@ -8,12 +8,15 @@
 //! Wiki専用認証・URL・単発送信と受信終了までのHTTP permit
 //!
 
+use std::error::Error;
 use std::future::{Future, poll_fn};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
+use rustls::CertificateError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
@@ -26,7 +29,8 @@ use crate::source::{CancelOnDrop, StopContext};
 use super::json::JsonValue;
 use super::lock::{self, LockData, LockLease};
 use super::receive::{self, Job, Received};
-use super::types::{FailureKind, SendState, WikiFailure, WikiOperation};
+use super::types::{ConnectionReason, FailureKind, SendState, WikiFailure,
+    WikiOperation};
 use super::upload::Upload;
 
 ///
@@ -70,9 +74,18 @@ impl Transport {
         if config.settings().limits.max_http_concurrency == 0 {
             return Err(fail(FailureKind::Preparation));
         }
+        /*
+         * 検証済みの追加証明書をWiki専用clientの既定信頼に加える
+         */
+        let certificates = config.settings().cert_bundle.iter()
+            .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
+            .collect::<reqwest::Result<Vec<_>>>()
+            .map_err(|_| fail(FailureKind::Preparation))?;
         let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(config.settings().insecure)
             .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_merge(certificates)
             .build().map_err(|_| fail(FailureKind::Preparation))?;
         /*
          * request構築だけで認証headerを検査し、値を型付き失敗へ移さない
@@ -192,9 +205,9 @@ impl Transport {
                     started.store(true, Ordering::Release);
                 }
                 execute.as_mut().poll(context)
-                    .map(|result| result.map_err(|_| failure(
+                    .map(|result| result.map_err(|error| failure(
                         FailureKind::Transport, SendState::Started, None,
-                    )))
+                    ).with_connection_reason(connection_reason(&error))))
             }) => response?,
             _ = self.stop.wait_stopped() => return Err(failure(
                 stopped(&self.stop),
@@ -430,8 +443,9 @@ impl Transport {
                     started.store(true, Ordering::Release);
                 }
                 execute.as_mut().poll(context).map(|result|
-                    result.map_err(|_| failure(FailureKind::Transport,
-                        SendState::Started, None, change.id)))
+                    result.map_err(|error| failure(FailureKind::Transport,
+                        SendState::Started, None, change.id)
+                        .with_connection_reason(connection_reason(&error))))
             }) => result?,
             _ = self.stop.wait_stopped() => return Err(failure(
                 stopped(&self.stop),
@@ -554,4 +568,144 @@ pub(super) struct ChangeReply {
 ///
 fn stopped(stop: &StopContext) -> FailureKind {
     super::check(stop).err().unwrap_or(FailureKind::Cancelled)
+}
+
+///
+/// 応答前の送信エラーを原文なしで分類する。
+/// # 概要
+/// reqwestの判定を使い、接続拒否と証明書はエラーの型を調べる。
+/// # 引数
+/// * `error` - 応答ヘッダーを得る前に返ったエラー
+/// # 戻り値
+/// 安全な接続理由
+///
+fn connection_reason(error: &reqwest::Error) -> ConnectionReason {
+    /*
+     * 下位層が公開するDNSとタイムアウトの判定を使う
+     */
+    if error.is_dns() {
+        return ConnectionReason::Dns;
+    }
+    if error.is_timeout() {
+        return ConnectionReason::Timeout;
+    }
+
+    /*
+     * 内包されたrustls型を飛ばさないようI/Oラッパーの格納値をたどる
+     */
+    inspect_connection_source(error, error.is_connect())
+}
+
+///
+/// 原因の型をたどり、証明書の検証エラーとTCP接続拒否を識別する。
+/// # 概要
+/// I/Oエラーのsourceが内包値の次に進む場合もその値を検査する。
+/// # 引数
+/// * `error` - 原因列の先頭
+/// * `connecting` - 下位層が接続時の失敗と判定したか
+/// # 戻り値
+/// 根拠のある診断、または詳細不明
+///
+fn inspect_connection_source(mut error: &(dyn Error + 'static),
+    connecting: bool) -> ConnectionReason
+{
+    /*
+     * 型と有限のI/O分類だけを検査する
+     */
+    loop {
+        if let Some(rustls::Error::InvalidCertificate(cert)) =
+            error.downcast_ref::<rustls::Error>()
+        {
+            return certificate_reason(cert);
+        }
+        if let Some(io) = error.downcast_ref::<io::Error>() {
+            if connecting && io.kind() == io::ErrorKind::ConnectionRefused {
+                return ConnectionReason::Refused;
+            }
+            if let Some(inner) = io.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        let Some(source) = error.source() else {
+            return ConnectionReason::Unknown;
+        };
+        error = source;
+    }
+}
+
+///
+/// rustlsの証明書エラーを表示用の根拠に変換する。
+/// # 引数
+/// * `error` - 証明書の検証エラー
+/// # 戻り値
+/// 証明書の値を含まない診断
+///
+fn certificate_reason(error: &CertificateError) -> ConnectionReason {
+    match error {
+        CertificateError::UnknownIssuer => ConnectionReason::UntrustedIssuer,
+        CertificateError::NotValidForName
+        | CertificateError::NotValidForNameContext { .. } =>
+            ConnectionReason::NameMismatch,
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } =>
+            ConnectionReason::Expired,
+        CertificateError::NotValidYet
+        | CertificateError::NotValidYetContext { .. } =>
+            ConnectionReason::NotYetValid,
+        _ => ConnectionReason::Certificate,
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use std::io;
+    use std::time::Duration;
+
+    use super::{connection_reason, inspect_connection_source,
+        CertificateError, ConnectionReason};
+
+    ///
+    /// I/O内包型の証明書失敗と接続拒否を確認する。
+    /// # 注記
+    /// rustlsエラーをI/Oエラーに二重に包み、接続拒否の型と併せて
+    /// 原文なしで分類できることを確認する。
+    /// # 戻り値
+    /// なし。期待と異なる分類はassertで失敗する。
+    ///
+    #[test]
+    fn classifies_typed_connection_sources() {
+        let certificate = io::Error::other(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(CertificateError::NotValidYet),
+        ));
+        assert_eq!(inspect_connection_source(&certificate, true),
+            ConnectionReason::NotYetValid);
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert_eq!(inspect_connection_source(&refused, true),
+            ConnectionReason::Refused);
+        assert_eq!(inspect_connection_source(&refused, false),
+            ConnectionReason::Unknown);
+    }
+
+    ///
+    /// 下位HTTP層が報告したタイムアウトの分類を確認する。
+    /// # 注記
+    /// ループバックで応答を返さず、reqwestの要求期限で終了させる。
+    /// # 戻り値
+    /// なし。タイムアウトを識別できないとassertで失敗する。
+    ///
+    #[tokio::test]
+    async fn classifies_reqwest_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy()
+            .timeout(Duration::from_millis(200)).build().unwrap();
+        let (request, accepted) = tokio::join!(client.get(url).send(),
+            tokio::time::timeout(Duration::from_secs(2), listener.accept()));
+        let _stream = accepted.unwrap().unwrap();
+        let error = request.unwrap_err();
+        assert_eq!(connection_reason(&error), ConnectionReason::Timeout);
+    }
 }

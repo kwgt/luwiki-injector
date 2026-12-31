@@ -149,7 +149,8 @@ pub(crate) async fn compare_received(before: ReceivedBody,
 /// # 戻り値
 /// worker結果、またはjoin後も元の期限/取消を保つ失敗
 ///
-async fn blocking<T, F>(stop: StopContext, stage: ProcessingStage, task: F)
+pub(super) async fn blocking<T, F>(stop: StopContext, stage: ProcessingStage,
+    task: F)
     -> Result<T, ExecutorFailure>
 where
     T: Send + 'static,
@@ -190,7 +191,7 @@ where
 /// # 戻り値
 /// 継続可能なら成功
 ///
-fn check(stop: &StopContext, stage: ProcessingStage)
+pub(super) fn check(stop: &StopContext, stage: ProcessingStage)
     -> Result<(), ExecutorFailure>
 {
     stop.checkpoint().map_err(|error| ExecutorFailure::stopped(error, stage))

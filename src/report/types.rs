@@ -232,12 +232,39 @@ pub(crate) struct OperationWarning {
 }
 
 ///
+/// 生の値を保持しないバージョン判定によるスキップ理由。
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionSkipReason {
+    /// 入力元にトップレベルのversionがない。
+    SourceMissing,
+    /// 入力元のversionが許容形式に合わない。
+    SourceInvalid,
+    /// 入力元のトップレベルにversionが重複している。
+    SourceDuplicate,
+    /// 入力元のfront matterを解析できない。
+    SourceMalformed,
+    /// Wikiページのversionが許容形式に合わない。
+    WikiInvalid,
+    /// Wikiページのトップレベルにversionが重複している。
+    WikiDuplicate,
+    /// Wikiページのfront matterを解析できない。
+    WikiMalformed,
+    /// 入力元とWikiページのversionが等しい。
+    Equal,
+    /// 入力元のversionがWikiページより古い。
+    SourceOlder,
+}
+
+///
 /// 排他的なページ別結果。
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageOutcome {
     Created,
     SkippedIdentical,
+    /// バージョン判定によるスキップとその理由。
+    SkippedVersion(VersionSkipReason),
     Updated,
     Recreated,
     /// 累積操作警告を独立列へ保持した適用済み結果。

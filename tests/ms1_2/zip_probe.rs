@@ -41,11 +41,11 @@ fn utf8_flag_matrix() -> Result<()> {
     let ascii = make_zip(&[("root/a.md", b"a")], CompressionMethod::Stored)?;
     let non_ascii =
         make_zip(&[("root/é.md", b"b")], CompressionMethod::Stored)?;
-    for (source, expected, enabled) in [
-        (&ascii, true, false),
-        (&ascii, true, true),
-        (&non_ascii, false, false),
-        (&non_ascii, true, true),
+    for (source, enabled) in [
+        (&ascii, false),
+        (&ascii, true),
+        (&non_ascii, false),
+        (&non_ascii, true),
     ] {
         /*
          * bit 11を切り替えmetadataと検査結果を照合する
@@ -55,10 +55,7 @@ fn utf8_flag_matrix() -> Result<()> {
         let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
         let file = archive.by_index(0)?;
         assert_eq!(file.get_metadata().is_utf8, enabled);
-        assert_eq!(
-            inspect_zip(&bytes, &ZipLimits::unlimited()).is_ok(),
-            expected
-        );
+        ensure!(inspect_zip(&bytes, &ZipLimits::unlimited()).is_ok());
     }
     Ok(())
 }
@@ -251,10 +248,10 @@ fn zip64_small_entries_and_footer() -> Result<()> {
 /// ZIP64でも重複、フラグ、両ヘッダの不整合を拒否
 ///
 /// # 概要
-/// ZIP64のUTF-8 flag欠落・不一致、localサイズ不整合、生名重複を個別に拒否する。
+/// ZIP64でもUTF-8フラグなしを受理し、不一致・サイズ不整合・生名重複を拒否する。
 ///
 /// # 戻り値
-/// すべての細工済みfixtureを拒否できれば成功
+/// フラグなしの受理と、構造不正の拒否が一致すれば成功
 ///
 /// # 注記
 /// ZIP64拡張サイズとbit 11の双方を変更する。
@@ -262,13 +259,13 @@ fn zip64_small_entries_and_footer() -> Result<()> {
 #[test]
 fn zip64_rejects_duplicate_flag_and_header_mismatch() -> Result<()> {
     /*
-     * ZIP64 fixtureのUTF-8 flag欠落と不一致を拒否する
+     * ZIP64でもフラグなしは受理し、両ヘッダーの不一致は拒否する
      */
     let original =
         make_zip64(&[("root/é.md", b"one"), ("root/a.md", b"two")], true)?;
     let mut flag_missing = original.clone();
     set_utf8_flags(&mut flag_missing, 0, false, false)?;
-    ensure!(inspect_zip(&flag_missing, &ZipLimits::unlimited()).is_err());
+    ensure!(inspect_zip(&flag_missing, &ZipLimits::unlimited()).is_ok());
 
     let mut flag_mismatch = original.clone();
     set_utf8_flags(&mut flag_mismatch, 0, true, false)?;

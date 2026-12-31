@@ -71,6 +71,13 @@ Wiki専用reqwest clientは`retry(reqwest::retry::never())`、
 GETを含め3xxを単発失敗として扱う。URL/queryは値としてescapeし、
 API応答に含まれるURLへ任意の後続要求を送らない。
 
+採用したPEM束は設定解決時に読み取り、PEMの形式と証明書を信頼ルートとして解析できる
+ことを確認して実行設定に保持する。
+Wiki専用クライアントの生成時に、保持した証明書を既定の信頼ルートへ追加する。
+接続時は証明書チェーン・ホスト名・有効期間の通常の検証を行う。ファイルの再読込は行わない。
+束が未指定の場合は既定の信頼ルートを使用する。ページソースの検証に成功して
+投入対象ページが0件なら、Wikiに接続せず、接続先のTLS証明書の検証も行わない。
+
 Basic/Bearerは検証済みWiki認証だけを使用する。Authorizationと
 `X-Lock-Authentication`は独立で、create/update/deleteはreadを暗黙包含しない。
 LuWiki 0.9.32ではlookup/meta/source GETはread、draft POSTはcreate、本文PUTはupdate、
@@ -84,6 +91,9 @@ pathへ適用される。既知IDも免除されず、lock認証や期限切れc
 旧f668710基線のWrite固定要求/prefix適用差は過去の照合結果であり、現行契約ではない。
 0.9.32の操作別scopeとPageAccessPolicyによる認可を原典で再照合した（第10節）。
 クライアントはopaqueな認証値をそのまま送り、401/403を観測事実として保持する。
+非空の確定計画では同じクライアントで `GET /api/hello` を一度行い、
+HTTP 200と本文 `hello` の完全受信後にページ開始を通知する。この確認は他の要求と
+同じ絶対期限・取消・接続診断を使う。ページの主操作で完全な403を受けた場合の続行はExecutorが決める。
 scopeをtoken文字列から推測せず、認可の回避やサーバー改修を行わない。
 
 送信準備・permit待ち前後と送信開始直前に停止を確認する。
@@ -109,6 +119,26 @@ ResponseReceivedはHTTP statusを観測した意味であり、全受信の完�
 HTTP応答拒否・サーバー応答不正・通信断は実行側の失敗であり、入力不正へ写さない。
 同じ404/410でも初回path照会以外は失敗として返す。
 再照合・再作成・lock解放の進行はこの単発結果を受けたExecutorが決める。
+
+### HTTP応答前の接続診断
+
+GETと変更要求のどちらも、送信を開始した後、HTTP応答ヘッダーの受信前に返った
+reqwestエラーをその場で分類する。元の `Transport`、送信状態、status未観測、
+既知IDを保持し、有限の原因分類を補足情報として結果に渡す。
+
+| 診断 | 判定根拠 |
+| --- | --- |
+| 名前解決失敗 | reqwestの `is_dns()` |
+| TCP接続拒否 | reqwestの `is_connect()` と、原因に含まれる `io::ErrorKind::ConnectionRefused` |
+| 通信タイムアウト | reqwestの `is_timeout()` |
+| 証明書検証失敗 | 原因に含まれる `rustls::Error::InvalidCertificate`。発行元未信頼、ホスト名不一致、期限切れ、有効期間開始前はそれぞれ対応する `CertificateError` で判定する。 |
+| 応答観測前の処理期限到達 | Wikiの要求が開始済み、status未観測、共有期限到達の三条件。既存の停止分類から表示時に判定する。 |
+
+下位エラーの原因と `io::Error` 内のエラー型を走査する。表示は確認できた型から選び、
+エラー原文やリクエストのURLを診断データに保持しない。詳細が得られない場合は
+HTTP応答が確認できなかった旨を表示する。送信開始前、明示の取消、HTTPステータス
+観測後の失敗、本文送信ワーカーに由来する失敗は、既存の分類と報告を使用する。
+再照合、ロック資源の処理、停止、終了コードの分岐は従来の結果型と観測事実に基づく。
 
 ## 4. 共有取消の待機とworker寿命
 
@@ -193,7 +223,10 @@ Streamの返却で期待全byteを呼出し側へ渡した事実によって確�
 Content-LengthによるStream破棄ではEOFまでpollされない可能性があるため、
 EOF未pollだけを失敗にしない。wire送信済みbyte数やサーバー受領量は推測しない。
 
-保証するのはアプリケーションの解析・保管用メモリを応答全量に比例させないことである。
+HTTP受信・保管と単発クライアントの応答解析では、アプリケーションの作業用メモリを応答全量に比例させない。
+Executorの版比較は受信済み本文を読み取り専用で開き、切り出したfront matterをLuWikiと同じ
+`serde_yaml_ng` で一括変換する。変換の前後で期限・取消を確認する。
+この版解析では値や構造に応じて一時メモリが増え得る。Wiki応答には従来どおり固定受信量上限を設けない。
 transport chunk、HTTP/TLS内部buffer、OS・thread・file管理まで含む絶対RSS上限は保証しない。
 一時領域の実使用量・受信中の停止遅延は実入力で確認する。
 
@@ -279,7 +312,9 @@ CreatedDraftは保持できても自動解除しない。Acquiredも非draft確�
 完全PUT400でもupload workerの終了確認と最後の共有停止・期限確認までは
 保持へ戻さない。join中の停止やworker失敗ではleaseを使用不可のまま返し、
 判明したstatusと既知IDを保持する。
-PUT403には保存後の解除失敗経路があるため、400以外の拒否は保持へ戻さない。
+PUT403から本文反映やロック解除の状態を確定せず、400以外の拒否は保持へ戻さない。
+固定参照版LuWikiの本文保存と通常のロック解除は同一トランザクションで確定する。
+接続先の実装差を考慮し、拒否のHTTP statusを適用・未適用の証明として扱わない。
 使用不可の資源は送信に使えず、
 最終Reportへ秘密を移さない。これらはサーバーの応答と原典に基づく資源状態であり、
 単発クライアントが停止後の再照合・解放を自動開始する契約ではない。
@@ -344,6 +379,7 @@ GETの正常結果には既存の最終停止確認を維持する。
 | --- | --- |
 | 共通StopContextのNotify待機 | 保存実装あり。permit/send/chunkを取消へ競合させ、既存worker checkpoint・guardを維持 |
 | reqwest 0.13.5 stream feature | 独自StreamをBodyへ接続する。tokio/fs・tokio-util/ioとwasm向けoptional依存のfeature統合あり |
+| rustls 0.23.45直接依存 | lock済みの版を既定機能なしで宣言し、設定された証明書を信頼ルートとして解析できるか検証する |
 | Tokio 1.53.1 | 直接feature追加なし。fsはreqwestから有効、io-utilは既存TLSで有効。File I/Oは独自blocking workerが所有 |
 | chrono 0.4.45直接依存 | default無効・stdだけ要求。RFC3339解析とSystemTimeのUTC比較。clock補正なし |
 | futures-core 0.3.34直接依存 | default無効。独自Stream traitだけに使用 |

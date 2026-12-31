@@ -13,6 +13,8 @@ use std::fmt;
 use super::types::{FailureCategory, ObservedState, OperationWarning, PageId,
     PageOutcome, PageResult, ProcessingStage};
 
+use crate::wiki_client::types::ConnectionReason;
+
 ///
 /// 単発Wiki操作と局所処理の区別。
 ///
@@ -31,6 +33,8 @@ pub(crate) enum FailureOrigin {
 pub(crate) enum DetailOperation {
     /// client初期化。
     Initialize,
+    /// ページ開始前の認証・疎通確認。
+    CheckAuth,
     /// path照会。
     Lookup,
     /// 本文取得。
@@ -160,11 +164,24 @@ pub(crate) struct FailureDetail {
     pub(crate) known_id: Option<PageId>,
     /// 任意の安全な診断。
     pub(crate) diagnostics: Option<SafeDiagnostics>,
+    /// 応答前のWiki通信失敗に付随する有限の理由。
+    pub(crate) connection_reason: Option<ConnectionReason>,
     /// 受信保管open等の元cause。新しいHTTPを意味しない。
     pub(crate) cause: Option<Box<FailureDetail>>,
 }
 
 impl FailureDetail {
+    ///
+    /// ページ処理前の認証確認に関する失敗かを判定する。
+    /// # 戻り値
+    /// Wiki認証の準備または事前確認で失敗した場合はtrue。
+    ///
+    pub(super) fn auth_failure(&self) -> bool {
+        self.operation == Some(DetailOperation::CheckAuth)
+            || (self.operation == Some(DetailOperation::Initialize)
+                && self.kind == DetailKind::Authentication)
+    }
+
     ///
     /// 元kindと応答観測から最終表示用の大分類を選ぶ。
     ///

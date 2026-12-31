@@ -201,7 +201,7 @@ async fn configured_report_entry_rejects_body_and_keeps_caller_warnings() {
     let mut report = Report::preflight();
     report.add_warnings(config.warnings());
     let error = acquire_and_validate_for_report(&config).await.unwrap_err();
-    assert!(matches!(error, Failure::Input));
+    assert!(matches!(error, Failure::Input(_)));
     report.fail(error);
     assert_eq!(report.exit_code(), 2);
     assert_eq!(config.warnings().len(), 1);
@@ -754,7 +754,7 @@ fn maps_body_failures_to_safe_report_exit_codes() {
     ] {
         let mut report = Report::preflight();
         let failure = error.into_failure();
-        if expected == 2 { assert!(matches!(failure, Failure::Input)); }
+        if expected == 2 { assert!(matches!(failure, Failure::Input(_))); }
         report.fail(failure);
         assert_eq!(report.exit_code(), expected);
     }

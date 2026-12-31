@@ -11,10 +11,12 @@
 use std::fmt;
 
 use crate::projection::ProjectionPlan;
+use crate::report::VersionSkipReason;
 use crate::report::types::{ObservedState, PageId, PageIdentity,
     ProcessingStage};
 use crate::source::SourceError;
 use crate::wiki_client::adapter::{ExecutionFailure, OperationEvidence};
+use crate::wiki_client::types::{FailureKind, SendState};
 use crate::wiki_client::{LookupResult, WikiFailure};
 
 ///
@@ -278,6 +280,8 @@ pub(crate) enum Completion {
     Created,
     /// bytes一致で変更を省略した。
     SkippedIdentical,
+    /// 版比較の結果により変更を省略した。
+    SkippedVersion(VersionSkipReason),
     /// 既存本文を更新した。
     Updated,
     /// 旧削除後に新IDで再作成した。
@@ -360,6 +364,19 @@ pub(super) enum PageFlow {
     Continue,
     /// 目的状態が確認できても後続を開始しない。
     Stop,
+}
+
+///
+/// 受信を完了した403かを検査する。
+/// # 引数
+/// * `failure` - 単発Wiki操作の確定事実
+/// # 戻り値
+/// 要求開始済みで完全なHTTP 403を受信した場合はtrue。
+///
+fn forbidden(failure: &ExecutionFailure) -> bool {
+    let facts = failure.facts();
+    facts.kind() == FailureKind::Http && facts.sent() == SendState::Started
+        && facts.status() == Some(403)
 }
 
 ///
@@ -585,8 +602,18 @@ impl PageStep {
     /// 後続を開始できるか
     ///
     pub(super) fn flow(&self) -> PageFlow {
-        if self.is_failed() || self.details.stop.is_some() { PageFlow::Stop }
-        else { PageFlow::Continue }
+        if self.details.stop.is_some() { return PageFlow::Stop; }
+        match &self.execution {
+            PageExecution::Failed(ExecutorFailure::Wiki(failure))
+                if forbidden(failure)
+                    && self.cleanup.as_ref().is_none_or(forbidden)
+                    && self.details.auxiliary.iter().all(|failure|
+                        matches!(failure, ExecutorFailure::Wiki(failure)
+                            if forbidden(failure))) => PageFlow::Continue,
+            PageExecution::Failed(_) | PageExecution::NotExecuted =>
+                PageFlow::Stop,
+            _ => PageFlow::Continue,
+        }
     }
 
     ///
@@ -666,14 +693,22 @@ pub(crate) struct ExecutionPage {
     /// 完了・主失敗・未実行。
     execution: PageExecution,
     /// 独立した明示解放の失敗。
-    cleanup_failure: Option<ExecutionFailure>,
+    pub(super) cleanup_failure: Option<ExecutionFailure>,
     /// 成否/実送信と区別した解除関数の呼出確認。
-    cleanup_attempted: bool,
+    pub(super) cleanup_attempted: bool,
     /// 再照合の観測・警告・停止理由。
-    details: PageDetails,
+    pub(super) details: PageDetails,
 }
 
 impl ExecutionPage {
+    ///
+    /// 確定計画のページ識別子を参照する。
+    ///
+    /// # 戻り値
+    /// 検証済みのWikiパスと入力参照。
+    ///
+    pub(crate) fn identity(&self) -> &PageIdentity { &self.identity }
+
     ///
     /// 結果を最終受け手へmoveする。
     ///
@@ -722,7 +757,7 @@ pub(crate) struct ExecutionBatch {
     pages: Vec<ExecutionPage>,
     /// 主失敗が発生した最初の位置。
     first_failure: Option<usize>,
-    /// 主失敗と区別した安全停止位置。
+    /// 続行できない結果を記録した位置。
     safety_stop: Option<usize>,
     /// ページ開始前の共有停止または内部整合失敗。
     pre_page_failure: Option<ExecutorFailure>,
@@ -771,10 +806,10 @@ impl ExecutionBatch {
         -> Result<(), ExecutorFailure>
     {
         /*
-         * 主失敗後の続行・二重記録・無効な解除段階を拒否する
+         * 停止後の続行・二重記録・無効な解除段階を拒否する
          */
         if index != self.next || index >= self.pages.len()
-            || self.first_failure.is_some() || self.pre_page_failure.is_some()
+            || self.pre_page_failure.is_some()
             || self.safety_stop.is_some()
             || matches!(&step.execution, PageExecution::NotExecuted)
             || step.cleanup.as_ref().is_some_and(|failure|
@@ -804,9 +839,9 @@ impl ExecutionBatch {
             PageExecution::NotExecuted => unreachable!("checked result"),
         };
         if matches!(&step.execution, PageExecution::Failed(_)) {
-            self.first_failure = Some(index);
+            self.first_failure.get_or_insert(index);
         }
-        if step.details.stop.is_some() { self.safety_stop = Some(index); }
+        if step.flow() == PageFlow::Stop { self.safety_stop = Some(index); }
         let page = &mut self.pages[index];
         page.last_stage = if step.cleanup_attempted {
             ProcessingStage::ReleaseLock
